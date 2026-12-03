@@ -1169,10 +1169,12 @@ fn main() {
                                     }
                                 }
                             }
-                            // Surface the fresh snapshot to the UI every tick (B2).
-                            let snapshot = poc_reporting.read().unwrap().clone();
-                            crate::events::emit("reporting-status", snapshot);
                         }
+
+                        // Surface the fresh snapshot to the UI every tick (B2 + Bug #7),
+                        // even before `install_id` is present so PoC failures never go silent.
+                        let snapshot = poc_reporting.read().unwrap().clone();
+                        crate::events::emit("reporting-status", snapshot);
 
                         // Refresh base_reward AND reward config from /versions/FEM
                         // (PoC.versions is the single source of truth for reward config)

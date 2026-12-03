@@ -4,13 +4,16 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use chrono::Local;
+use chrono::{DateTime, Utc};
 
 use crate::api::types::ApiPocSlot;
 
 /// On-disk JSONL cache for submitted PoC slots.
 ///
-/// One file per calendar day under `<app_data_dir>/poc_slots/<YYYY-MM-DD>.jsonl`.
+/// One file per UTC calendar day under `<app_data_dir>/poc_slots/<YYYY-MM-DD>.jsonl`.
+/// Using UTC matches `poc::reporter::current_slot_number()` (`Utc::now()`), so
+/// slots `0..143` align 1:1 with `00:00–23:59 UTC` without missing leading
+/// columns or cross-day slot mixing in negative-offset timezones (Discord Bug #10).
 /// Each 10-minute tick appends one line. Reads deduplicate by slot number so the
 /// latest value for a slot wins and callers always get a stable 0..143 sequence.
 pub struct PocCache {
@@ -28,9 +31,19 @@ impl PocCache {
         }
     }
 
-    /// Append a submitted slot to today's JSONL file.
+    /// Today's UTC date key (`YYYY-MM-DD`), matching `reporter::current_slot_number()`.
+    pub fn utc_today() -> String {
+        crate::poc::reporter::utc_date_key(Utc::now())
+    }
+
+    /// Append a submitted slot to today's UTC JSONL file.
     pub fn append(&self, slot: &ApiPocSlot) -> Result<()> {
-        let date = Local::now().format("%Y-%m-%d").to_string();
+        self.append_at(Utc::now(), slot)
+    }
+
+    /// Append a submitted slot keyed to the UTC calendar day of `at`.
+    pub fn append_at(&self, at: DateTime<Utc>, slot: &ApiPocSlot) -> Result<()> {
+        let date = crate::poc::reporter::utc_date_key(at);
         let path = self.root.join(format!("{}.jsonl", date));
         fs::create_dir_all(&self.root)?;
         let first_write_of_day = !path.exists();
@@ -41,15 +54,15 @@ impl PocCache {
         writeln!(file, "{}", line)?;
 
         if first_write_of_day {
-            self.prune_old_files();
+            self.prune_old_files_at(at);
         }
         Ok(())
     }
 
-    /// Best-effort deletion of day-files past retention. Runs once per day,
-    /// on the first append to a fresh day file.
-    fn prune_old_files(&self) {
-        let cutoff = Local::now().date_naive() - chrono::Duration::days(RETENTION_DAYS);
+    /// Best-effort deletion of day-files past retention (UTC). Runs once per
+    /// UTC day, on the first append to a fresh day file.
+    fn prune_old_files_at(&self, now: DateTime<Utc>) {
+        let cutoff = now.date_naive() - chrono::Duration::days(RETENTION_DAYS);
         if let Ok(entries) = fs::read_dir(&self.root) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
@@ -89,3 +102,7 @@ impl PocCache {
         Ok(slots)
     }
 }
+
+#[cfg(test)]
+#[path = "cache_utc_alignment_discord10_tests.rs"]
+mod cache_utc_alignment_discord10_tests;

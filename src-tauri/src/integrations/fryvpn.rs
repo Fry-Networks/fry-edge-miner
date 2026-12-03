@@ -9,6 +9,12 @@ use std::time::Duration;
 use tracing::{info, warn};
 
 const ALGOD_SERVER: &str = "https://mainnet-api.algonode.cloud";
+/// Discord Bug #7: automatic Nodely mainnet fallback when `ALGOD_SERVER` fails
+/// DNS lookup or connection (e.g. `lookup mainnet-api.algonode.cloud: no such host`).
+const ALGOD_FALLBACK_SERVER: &str = "https://mainnet-api.4160.nodely.dev";
+/// Remembers a fallback server that succeeded after the primary failed so
+/// `frynode` can be spawned against the working endpoint too.
+static LAST_WORKING_ALGOD_SERVER: Mutex<Option<String>> = Mutex::new(None);
 /// The preferred port frynode is started on (`-api-port`) and the one FEM probes.
 const FRYNODE_API_PORT: u16 = 8088;
 const FRYNODE_API_PORT_FALLBACK_MAX: u16 = 8120;
@@ -144,6 +150,41 @@ impl FryVpnIntegration {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| ALGOD_SERVER.to_string())
+    }
+
+    /// Fallback algod endpoint used ONLY when the primary fails DNS/connect or
+    /// returns an unparseable/5xx answer. Defaults to Nodely when using the
+    /// shipped mainnet default, and stays `None` for explicit custom/LocalNet
+    /// `FRYNODE_ALGOD_SERVER` overrides unless `FRYNODE_ALGOD_FALLBACK_SERVER`
+    /// is explicitly set.
+    fn algod_fallback_server() -> Option<String> {
+        if let Ok(raw) = std::env::var("FRYNODE_ALGOD_FALLBACK_SERVER") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        let custom_primary = std::env::var("FRYNODE_ALGOD_SERVER")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        match custom_primary.as_deref() {
+            None => Some(ALGOD_FALLBACK_SERVER.to_string()),
+            Some(s) if s.trim_end_matches('/') == ALGOD_SERVER => {
+                Some(ALGOD_FALLBACK_SERVER.to_string())
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// Server string to hand `frynode` via `-algod-server`: if default mainnet
+    /// `ALGOD_SERVER` just failed and Nodely fallback succeeded, hand Nodely to
+    /// `frynode` so it doesn't hit the same DNS failure on startup.
+    fn algod_server_for_frynode() -> String {
+        if let Some(fallback) = LAST_WORKING_ALGOD_SERVER.lock().unwrap().clone() {
+            return fallback;
+        }
+        Self::algod_server()
     }
 
     fn algod_port() -> String {
@@ -1019,16 +1060,36 @@ fn algod_base_url(server: &str, port: &str) -> String {
     }
 }
 
+/// PURE (Discord Bug #7): ordered algod base URLs to try for one lookup.
+/// Always tries `server` first; appends `fallback` only when provided and
+/// distinct from primary.
+pub(crate) fn algod_candidate_urls(
+    server: &str,
+    port: &str,
+    fallback: Option<&str>,
+) -> Vec<(String, String)> {
+    let primary_raw = server.trim().trim_end_matches('/').to_string();
+    let primary_url = algod_base_url(&primary_raw, port);
+    let mut out = vec![(primary_raw, primary_url.clone())];
+    if let Some(fb_raw) = fallback
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+    {
+        let fb_url = algod_base_url(fb_raw, "443");
+        if fb_url != primary_url {
+            out.push((fb_raw.to_string(), fb_url));
+        }
+    }
+    out
+}
+
 impl FryVpnIntegration {
     /// FAIL-12: the ONE request builder for every FEM algod read, aimed at the
     /// same server, port and token frynode is started with. The balance read
     /// used the server alone — no port, no token — so a token-protected algod
     /// (LocalNet) answered 401 and the gate saw an unreadable wallet.
-    fn algod_get(path: &str, timeout: Duration) -> reqwest::RequestBuilder {
-        let url = format!(
-            "{}{path}",
-            algod_base_url(&Self::algod_server(), &Self::algod_port())
-        );
+    fn algod_get_at(base_url: &str, path: &str, timeout: Duration) -> reqwest::RequestBuilder {
+        let url = format!("{base_url}{path}");
         let request = reqwest::Client::new().get(url).timeout(timeout);
         match Self::algod_token().trim() {
             "" => request,
@@ -1036,27 +1097,96 @@ impl FryVpnIntegration {
         }
     }
 
-    /// One algod account read.
+    /// One algod account read, with automatic Nodely fallback when default
+    /// `mainnet-api.algonode.cloud` fails DNS/connect or returns a 5xx/HTML page.
     ///
     /// `Err` carries a short reason for the card and never a balance — an HTML
     /// error page or a rate-limit body read as "0" would tell an owner who has
     /// already funded the wallet to send more.
     async fn read_wallet_balance(address: &str) -> Result<(u64, u64), String> {
-        let resp = Self::algod_get(&format!("/v2/accounts/{address}"), ALGOD_READ_BUDGET)
-            .send()
-            .await
-            .map_err(|e| format!("algod unreachable: {e}"))?;
-        let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| format!("algod response unreadable: {e}"))?;
-        parse_account_balance(&body).ok_or_else(|| format!("algod returned HTTP {status}"))
+        let path = format!("/v2/accounts/{address}");
+        let candidates = algod_candidate_urls(
+            &Self::algod_server(),
+            &Self::algod_port(),
+            Self::algod_fallback_server().as_deref(),
+        );
+        let started = std::time::Instant::now();
+        let mut last_err = "algod unreachable".to_string();
+
+        for (idx, (raw_server, base_url)) in candidates.iter().enumerate() {
+            let remaining = ALGOD_READ_BUDGET.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            let attempt_timeout = if idx + 1 < candidates.len() {
+                remaining.min(ALGOD_READ_BUDGET / 2)
+            } else {
+                remaining
+            };
+
+            match Self::algod_get_at(base_url, &path, attempt_timeout)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let status = resp.status();
+                    match resp.text().await {
+                        Ok(body) => {
+                            if let Some(balance) = parse_account_balance(&body) {
+                                let mut slot = LAST_WORKING_ALGOD_SERVER.lock().unwrap();
+                                *slot = (idx > 0).then(|| raw_server.clone());
+                                if idx > 0 {
+                                    info!(
+                                        fallback = raw_server.as_str(),
+                                        "fryDVPN algod balance read succeeded via fallback endpoint"
+                                    );
+                                }
+                                return Ok(balance);
+                            }
+                            last_err = format!("algod returned HTTP {status}");
+                            // A 401/403 token error on a custom algod won't be fixed by fallback.
+                            if status.as_u16() == 401 {
+                                break;
+                            }
+                            if idx + 1 < candidates.len() {
+                                warn!(
+                                    primary = raw_server.as_str(),
+                                    status = %status,
+                                    "Primary algod returned unparseable balance response — trying fallback"
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            last_err = format!("algod response unreadable: {e}");
+                            if idx + 1 < candidates.len() {
+                                warn!(
+                                    primary = raw_server.as_str(),
+                                    error = %e,
+                                    "Primary algod response unreadable — trying fallback"
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_err = format!("algod unreachable: {e}");
+                    if idx + 1 < candidates.len() {
+                        warn!(
+                            primary = raw_server.as_str(),
+                            error = %e,
+                            "Primary algod unreachable (DNS/connect failure) — trying fallback"
+                        );
+                    }
+                }
+            }
+        }
+        Err(last_err)
     }
 
     /// FAIL-2: one read of this node's NodeRegistry box, through the same
-    /// builder as the balance read. The key is the node address in algod's
-    /// `addr:` form. A failure is logged with its status only, never a body.
+    /// builder (and automatic Nodely fallback) as the balance read. The key is
+    /// the node address in algod's `addr:` form. A failure is logged with its
+    /// status only, never a body.
     ///
     /// `budget` is what is left of `ALGOD_READ_BUDGET` after the balance read;
     /// with nothing left there is no request and the answer is Unknown.
@@ -1068,14 +1198,65 @@ impl FryVpnIntegration {
         let registration = if budget.is_zero() {
             Registration::Unknown("no time left in the algod read budget".to_string())
         } else {
-            match Self::algod_get(&path, budget).send().await {
-                Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    let body = resp.text().await.unwrap_or_default();
-                    registration_from_box_read(status, &body)
+            let candidates = algod_candidate_urls(
+                &Self::algod_server(),
+                &Self::algod_port(),
+                Self::algod_fallback_server().as_deref(),
+            );
+            let started = std::time::Instant::now();
+            let mut last_unknown =
+                Registration::Unknown("no time left in the algod read budget".to_string());
+            let mut resolved = None;
+
+            for (idx, (raw_server, base_url)) in candidates.iter().enumerate() {
+                let remaining = budget.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    break;
                 }
-                Err(e) => Registration::Unknown(format!("algod unreachable: {e}")),
+                let attempt_timeout = if idx + 1 < candidates.len() {
+                    remaining.min(budget / 2)
+                } else {
+                    remaining
+                };
+
+                let attempt = match Self::algod_get_at(base_url, &path, attempt_timeout)
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        let body = resp.text().await.unwrap_or_default();
+                        registration_from_box_read(status, &body)
+                    }
+                    Err(e) => Registration::Unknown(format!("algod unreachable: {e}")),
+                };
+
+                match attempt {
+                    Registration::Registered | Registration::Unregistered => {
+                        let mut slot = LAST_WORKING_ALGOD_SERVER.lock().unwrap();
+                        *slot = (idx > 0).then(|| raw_server.clone());
+                        if idx > 0 {
+                            info!(
+                                fallback = raw_server.as_str(),
+                                "fryDVPN registry box read succeeded via fallback endpoint"
+                            );
+                        }
+                        resolved = Some(attempt);
+                        break;
+                    }
+                    Registration::Unknown(detail) => {
+                        if idx + 1 < candidates.len() {
+                            warn!(
+                                primary = raw_server.as_str(),
+                                detail = %detail,
+                                "Primary algod registry box read failed — trying fallback"
+                            );
+                        }
+                        last_unknown = Registration::Unknown(detail);
+                    }
+                }
             }
+            resolved.unwrap_or(last_unknown)
         };
         if let Registration::Unknown(detail) = &registration {
             warn!(detail = %detail, "Could not read this node's registry box - it is never taken as registered");
@@ -1279,6 +1460,13 @@ impl FryVpnIntegration {
         // generated a fresh 0-ALGO identity and RegisterNode failed with an
         // overspend the user could do nothing about.
         let funding = self.resolve_funded_identity().await;
+        // Discord Bug #7: if default algonode failed DNS and Nodely fallback
+        // answered during the wallet read, steer frynode to Nodely as well.
+        if let Some(pos) = args.iter().position(|a| a == "-algod-server") {
+            if let Some(val) = args.get_mut(pos + 1) {
+                *val = Self::algod_server_for_frynode();
+            }
+        }
         // FAIL-2: that was a fresh wallet read; the health loop's backoff
         // counts from it.
         WALLET_WATCH.lock().unwrap().restart_backoff();
@@ -1426,6 +1614,7 @@ impl Integration for FryVpnIntegration {
         *PARKED_RULE_REASON.lock().unwrap() = None;
         // FAIL-2: nor does anything learned about the wallet survive a stop.
         *WALLET_WATCH.lock().unwrap() = WalletWatch::new();
+        *LAST_WORKING_ALGOD_SERVER.lock().unwrap() = None;
         {
             let mut sup = self.supervisor.lock().unwrap();
             sup.stop_integration("fryvpn")
@@ -2529,3 +2718,8 @@ mod fryvpn_c6_heartbeat_suffix_tests;
 #[cfg(test)]
 #[path = "p0_funding_copy_tests.rs"]
 mod p0_funding_copy_tests;
+
+/// Discord Bug #7 (Jesco39967): Nodely algod fallback when algonode fails DNS/connect.
+#[cfg(test)]
+#[path = "fryvpn_algod_fallback_discord7_tests.rs"]
+mod fryvpn_algod_fallback_discord7_tests;

@@ -18,11 +18,21 @@ const SLOT_INTERVAL_MINUTES: u32 = 10;
 /// Must stay below the 60s tick so a slow check delays one report at most.
 const HEALTH_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
-/// Calculate the current slot number (0-143)
-pub fn current_slot_number() -> u32 {
-    let now = Utc::now();
-    let minutes_since_midnight = now.hour() * 60 + now.minute();
+/// Calculate the slot number (0-143) for a given UTC timestamp.
+pub fn slot_number_for(dt: chrono::DateTime<Utc>) -> u32 {
+    let minutes_since_midnight = dt.hour() * 60 + dt.minute();
     (minutes_since_midnight / SLOT_INTERVAL_MINUTES) % SLOTS_PER_DAY
+}
+
+/// Canonical UTC calendar date key (`YYYY-MM-DD`) paired with [`slot_number_for`]
+/// so slot `0..143` maps 1:1 to `00:00–23:59 UTC` of the same cache file.
+pub fn utc_date_key(dt: chrono::DateTime<Utc>) -> String {
+    dt.format("%Y-%m-%d").to_string()
+}
+
+/// Calculate the current slot number (0-143) in UTC.
+pub fn current_slot_number() -> u32 {
+    slot_number_for(Utc::now())
 }
 
 use chrono::Timelike;

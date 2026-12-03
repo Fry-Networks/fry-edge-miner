@@ -16,6 +16,9 @@ import {
   fryvpnFundingAddress,
   fryvpnAlgorandUri,
   fryvpnFundingGuidance,
+  fryvpnDustAndAddressHint,
+  fryvpnRecommendedTopupUri,
+  RECOMMENDED_TOPUP_PRESETS,
 } from '../lib/types'
 import CopyField from './primitives/CopyField'
 import FryvpnQr from './FryvpnQr'
@@ -63,6 +66,12 @@ export default function IntCard({ intg, onToggle, dockerNote, onForceReinstall, 
   const fryvpnAddr = id === 'fryvpn' ? fryvpnFundingAddress(health, lastError) : null
   const fryvpnUri = id === 'fryvpn' ? fryvpnAlgorandUri(health, lastError) : null
   const fryvpnGuidance = id === 'fryvpn' ? fryvpnFundingGuidance(health, lastError) : null
+  const fryvpnDustHint = id === 'fryvpn' ? fryvpnDustAndAddressHint(health, lastError) : null
+  const [fryvpnTopupMicro, setFryvpnTopupMicro] = useState<number | null>(null)
+  const selectedFryvpnUri =
+    fryvpnAddr && fryvpnTopupMicro !== null
+      ? fryvpnRecommendedTopupUri(fryvpnAddr, fryvpnTopupMicro) ?? fryvpnUri
+      : fryvpnUri
   const isSdk = tier === 'sdk'
   // F17: reward role (required vs boost) is independent of partner provenance.
   const isRequired = isRequiredIntegration(id)
@@ -361,9 +370,61 @@ export default function IntCard({ intg, onToggle, dockerNote, onForceReinstall, 
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                   <CopyField val={fryvpnAddr} />
-                  <FryvpnQr value={fryvpnUri} />
+                  <FryvpnQr value={selectedFryvpnUri ?? fryvpnUri} />
+                </div>
+                <div
+                  data-testid={`fryvpn-topup-presets-${id}`}
+                  style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}
+                >
+                  <span style={{ fontSize: 10, color: 'var(--t1)' }}>QR amount:</span>
+                  <button
+                    type="button"
+                    data-testid={`fryvpn-preset-min-${id}`}
+                    onClick={() => setFryvpnTopupMicro(null)}
+                    style={{
+                      fontFamily: 'var(--fm)',
+                      fontSize: 10,
+                      padding: '2px 7px',
+                      borderRadius: 'var(--radsm)',
+                      border: `1px solid ${fryvpnTopupMicro === null ? 'var(--teal)' : 'var(--b1)'}`,
+                      background: fryvpnTopupMicro === null ? 'var(--tealg)' : 'var(--s3)',
+                      color: fryvpnTopupMicro === null ? 'var(--teal)' : 'var(--t1)',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    Minimum
+                  </button>
+                  {RECOMMENDED_TOPUP_PRESETS.map((preset) => {
+                    const selected = fryvpnTopupMicro === preset.microAlgos
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        data-testid={`fryvpn-preset-${preset.id}-${id}`}
+                        onClick={() => setFryvpnTopupMicro(preset.microAlgos)}
+                        title={`Recommended ${preset.label} top-up (${preset.runwayLabel} of heartbeats)`}
+                        style={{
+                          fontFamily: 'var(--fm)',
+                          fontSize: 10,
+                          padding: '2px 7px',
+                          borderRadius: 'var(--radsm)',
+                          border: `1px solid ${selected ? 'var(--teal)' : 'var(--b1)'}`,
+                          background: selected ? 'var(--tealg)' : 'var(--s3)',
+                          color: selected ? 'var(--teal)' : 'var(--t1)',
+                          cursor: 'pointer'
+                        }}
+                      >
+                        {preset.label} ({preset.runwayLabel})
+                      </button>
+                    )
+                  })}
                 </div>
                 {fryvpnGuidance && <span>{fryvpnGuidance}</span>}
+                {fryvpnDustHint && (
+                  <span data-testid={`fryvpn-dust-hint-${id}`} style={{ color: 'var(--t1)' }}>
+                    {fryvpnDustHint}
+                  </span>
+                )}
               </div>
             )}
             {stLbl === 'Setup required' && SETUP_GUIDANCE[id] && (

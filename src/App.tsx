@@ -15,8 +15,16 @@ import { REQUIRED_INTEGRATIONS } from './lib/integrationMeta'
 import { hasFailingIntegration } from './lib/setupRequired'
 import { deriveConnectivity } from './lib/connectivity'
 import { useDevice } from './hooks/useDevice'
+import { useReporting } from './hooks/useReporting'
+import { condenseError } from './lib/error'
 import { makeName } from './lib/names'
 import { isTauri } from './lib/tauri'
+import {
+  derivePocConnectivityBanner,
+  effectiveTopBarConnectivity,
+  extractAlgodConnectivityIssue,
+  type PocConnectivityBanner as PocConnectivityBannerData,
+} from './lib/types'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { type HardeningWarning } from './lib/hardeningWarning'
@@ -139,6 +147,46 @@ function IntegrationsErrorCard({ error, onRetry }: { error: string; onRetry: () 
   )
 }
 
+function PocConnectivityNotice({ banner }: { banner: PocConnectivityBannerData }) {
+  const isError = banner.severity === 'error'
+  const accent = isError ? 'var(--red)' : 'var(--amb)'
+  return (
+    <div
+      role="alert"
+      data-testid="poc-connectivity-banner"
+      style={{
+        padding: '8px 16px',
+        background: `${accent}18`,
+        borderBottom: `1px solid ${accent}40`,
+        fontFamily: 'var(--fb)',
+        fontSize: 12,
+        color: accent,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 2
+      }}
+    >
+      <div>
+        <strong>{banner.headline}.</strong>{' '}
+        {condenseError(banner.detail)}
+      </div>
+      {(banner.consecutivePocFailures > 0 || banner.lastPocSuccessAt || banner.algodIssue) && (
+        <div style={{ fontSize: 11, color: 'var(--t1)', display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+          {banner.consecutivePocFailures > 0 && (
+            <span>Failed heartbeats: {banner.consecutivePocFailures}</span>
+          )}
+          {banner.lastPocSuccessAt && (
+            <span>Last PoC OK: {banner.lastPocSuccessAt}</span>
+          )}
+          {banner.algodIssue && banner.algodIssue !== banner.detail && (
+            <span>{banner.algodIssue}</span>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 // FAIL-11: the boot pass and the pre-update re-assert both run hardening
 // `Automatic`, which the gate refuses before any UAC prompt — that's by
 // design (B3), but until this banner existed the ONLY record of it was a log
@@ -147,7 +195,15 @@ function IntegrationsErrorCard({ error, onRetry }: { error: string; onRetry: () 
 // applied (after a decline, or proactively) has a real gesture to ask for
 // it. Dismissible so a user who has already read the manual-command fallback
 // isn't stuck looking at it.
-function HardeningWarningBanner({ warning, onDismiss }: { warning: HardeningWarning; onDismiss: () => void }) {
+function HardeningWarningBanner({
+  warning,
+  onDismiss,
+  onSuccess,
+}: {
+  warning: HardeningWarning
+  onDismiss: () => void
+  onSuccess: () => void
+}) {
   const [busy, setBusy] = useState(false)
   const [retryError, setRetryError] = useState<string | null>(null)
 
@@ -155,7 +211,10 @@ function HardeningWarningBanner({ warning, onDismiss }: { warning: HardeningWarn
     setBusy(true)
     setRetryError(null)
     invoke('retry_hardening')
-      .then(() => onDismiss())
+      .then(() => {
+        onSuccess()
+        onDismiss()
+      })
       // A failed retry re-emits `elevation-required`, which updates
       // `warning` above via the listener in AppShell — this local error is
       // just for the case the command itself rejects before that happens.
@@ -238,11 +297,15 @@ function AppShell({ deviceName, minerKey, deregister, deviceError }: { deviceNam
   // Badge reflects reachability of the Fry backend only. Docker state is a
   // local prerequisite surfaced via the TopBar Docker chip + per-card errors,
   // never via the connectivity badge (users read "Degraded" as "offline").
-  const connectivity = deriveConnectivity({
+  const reporting = useReporting()
+  const baseConnectivity = deriveConnectivity({
     deviceError,
     integrationsError: error,
     dockerStatus: system?.docker ?? null
   })
+  const connectivity = effectiveTopBarConnectivity(baseConnectivity, reporting)
+  const algodIssue = extractAlgodConnectivityIssue(integrations)
+  const pocBanner = derivePocConnectivityBanner(reporting, algodIssue)
   const dockerChip = system && system.docker !== 'ready' ? system.docker : null
 
   // FAIL-11: the backend's `elevation-required` event is the only record a
@@ -256,6 +319,39 @@ function AppShell({ deviceName, minerKey, deregister, deviceError }: { deviceNam
     if (!isTauri()) return
     return subscribeToHardeningStatus({ invoke, listen, setWarning: setHardeningWarning })
   }, [])
+
+  // Discord Bug #8: clear the hardening banner and immediately refresh
+  // integration cards when backend hardening completes or unparks Fry dVPN.
+  useEffect(() => {
+    if (!isTauri()) return
+    let cancelled = false
+    let unlistenCleared: (() => void) | undefined
+    let unlistenUpdated: (() => void) | undefined
+    listen('hardening-cleared', () => {
+      if (cancelled) return
+      setHardeningWarning(null)
+      void refetch()
+    })
+      .then((fn) => {
+        if (cancelled) fn()
+        else unlistenCleared = fn
+      })
+      .catch(() => {})
+    listen('integrations-updated', () => {
+      if (cancelled) return
+      void refetch()
+    })
+      .then((fn) => {
+        if (cancelled) fn()
+        else unlistenUpdated = fn
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+      unlistenCleared?.()
+      unlistenUpdated?.()
+    }
+  }, [refetch])
 
   return (
     <div
@@ -271,11 +367,18 @@ function AppShell({ deviceName, minerKey, deregister, deviceError }: { deviceNam
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
         <TopBar page={page} connectivity={connectivity} docker={dockerChip} />
         {error && <ErrorBanner error={error} />}
+        {pocBanner && <PocConnectivityNotice banner={pocBanner} />}
         {hardeningWarning && (
-          <HardeningWarningBanner warning={hardeningWarning} onDismiss={() => setHardeningWarning(null)} />
+          <HardeningWarningBanner
+            warning={hardeningWarning}
+            onDismiss={() => setHardeningWarning(null)}
+            onSuccess={() => {
+              void refetch()
+            }}
+          />
         )}
         <div style={{ flex: 1, overflow: 'hidden' }}>
-          {page === 'dashboard' && <Dashboard intgs={integrations} system={system} />}
+          {page === 'dashboard' && <Dashboard intgs={integrations} system={system} showReportingBanner={false} />}
           {page === 'integrations' &&
             (integrations.length === 0 && error ? (
               <IntegrationsErrorCard error={error} onRetry={refetch} />

@@ -17,7 +17,12 @@ import { rewardBreakdown } from '../lib/rewardBreakdown'
 import { SDK_REPORT_LINE } from '../lib/support'
 import { sdkActiveLine, sdkCounts, splitByRewardRole, splitByTier, tierCounts } from '../lib/tierSplit'
 import { deriveRewardDisplay } from '../lib/rewardReadiness'
-import type { HealthStatus, LifecycleState, SystemStatus } from '../lib/types'
+import {
+  derivePocConnectivityBanner,
+  type HealthStatus,
+  type LifecycleState,
+  type SystemStatus,
+} from '../lib/types'
 
 interface DashboardIntegration {
   id: string
@@ -43,6 +48,8 @@ interface DashboardProps {
    *  wasn't ready, so it could never agree with the card's 'Unavailable'
    *  state — the one input B14's original fix didn't thread through. */
   system?: SystemStatus | null
+  /** AppShell already renders the global PoC/Algod connectivity banner across all pages. */
+  showReportingBanner?: boolean
 }
 
 /**
@@ -124,20 +131,16 @@ function MiniCard({
   )
 }
 
-export default function Dashboard({ intgs, system }: DashboardProps) {
+export default function Dashboard({ intgs, system, showReportingBanner = true }: DashboardProps) {
   const { rewards } = useRewards()
   const reporting = useReporting()
   // G4 review finding 15: same formula as Integrations.tsx's dockerNotReady,
   // so a tile can agree with the card on whether a docker-requiring
   // integration is 'Unavailable' rather than merely 'Not installed'.
   const dockerNotReady = !!system && system.docker !== 'ready'
-  // B2: truthful reporting banner — red when PoC/lease is persistently
-  // failing, amber during transient retries.
-  const notReporting =
-    !!reporting?.registered &&
-    (reporting.consecutive_poc_failures >= 3 || (!reporting.lease_active && !!reporting.lease_error))
-  const reportingDegraded =
-    !!reporting?.registered && !notReporting && reporting.consecutive_poc_failures > 0
+  // B2 + Discord Bug #7: truthful reporting banner derived from the shared
+  // helper so Dashboard and AppShell agree on connectivity diagnostics.
+  const pocBanner = showReportingBanner ? derivePocConnectivityBanner(reporting) : null
   const summary = rewards.summary
   // One required integration active earns the full base reward; the second is
   // the largest single boost. Optional integrations earn whether or not a
@@ -183,36 +186,22 @@ export default function Dashboard({ intgs, system }: DashboardProps) {
         height: '100%'
       }}
     >
-      {notReporting && (
+      {pocBanner && (
         <div
+          role="alert"
+          data-testid="dashboard-poc-connectivity-banner"
           style={{
             padding: '10px 14px',
-            background: 'var(--red)18',
-            border: '1px solid var(--red)40',
+            background: pocBanner.severity === 'error' ? 'var(--red)18' : 'var(--amb)18',
+            border: `1px solid ${pocBanner.severity === 'error' ? 'var(--red)40' : 'var(--amb)40'}`,
             borderRadius: 'var(--rad)',
             fontFamily: 'var(--fb)',
             fontSize: 12,
-            color: 'var(--red)'
+            color: pocBanner.severity === 'error' ? 'var(--red)' : 'var(--amb)'
           }}
         >
-          <strong>Not reporting to Fry Networks.</strong>{' '}
-          {condenseError(reporting?.last_poc_error || reporting?.lease_error || 'PoC submissions are failing.')}{' '}
-          Rewards pause while reporting is down — the status below may be stale.
-        </div>
-      )}
-      {reportingDegraded && (
-        <div
-          style={{
-            padding: '10px 14px',
-            background: 'var(--amb)18',
-            border: '1px solid var(--amb)40',
-            borderRadius: 'var(--rad)',
-            fontFamily: 'var(--fb)',
-            fontSize: 12,
-            color: 'var(--amb)'
-          }}
-        >
-          Reporting hiccup — retrying automatically. Last error: {condenseError(reporting?.last_poc_error ?? '')}
+          <strong>{pocBanner.headline}.</strong>{' '}
+          {condenseError(pocBanner.detail)}
         </div>
       )}
       <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
@@ -319,7 +308,22 @@ export default function Dashboard({ intgs, system }: DashboardProps) {
             }}
           >
             <div>
-              <div style={{ fontFamily: 'var(--fh)', fontWeight: 600, fontSize: 12, color: 'var(--txt)' }}>PoC Slots</div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <div style={{ fontFamily: 'var(--fh)', fontWeight: 600, fontSize: 12, color: 'var(--txt)' }}>PoC Slots</div>
+                <span
+                  data-testid="poc-slots-tz"
+                  style={{
+                    fontFamily: 'var(--fm)',
+                    fontSize: 9,
+                    color: 'var(--t2)',
+                    background: 'var(--s3)',
+                    padding: '1px 5px',
+                    borderRadius: 'var(--radsm)'
+                  }}
+                >
+                  00h–23h UTC
+                </span>
+              </div>
               <div style={{ fontFamily: 'var(--fb)', fontSize: 11, color: 'var(--t2)' }}>Today · 144 slots</div>
             </div>
             <span style={{ fontFamily: 'var(--fm)', fontSize: 11, color: 'var(--teal)' }}>{slotHits}/144</span>
