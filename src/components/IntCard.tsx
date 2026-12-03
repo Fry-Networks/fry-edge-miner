@@ -60,9 +60,9 @@ export default function IntCard({ intg, onToggle, dockerNote, onForceReinstall, 
   // instead of burying it in a truncated one-liner.
   const fundingAddr = id === 'sentinel' ? sentinelFundingAddress(health) : null
   const minDvpn = id === 'sentinel' ? sentinelFundingMinDvpn(health) : null
-  const fryvpnAddr = id === 'fryvpn' ? fryvpnFundingAddress(health) : null
-  const fryvpnUri = id === 'fryvpn' ? fryvpnAlgorandUri(health) : null
-  const fryvpnGuidance = id === 'fryvpn' ? fryvpnFundingGuidance(health) : null
+  const fryvpnAddr = id === 'fryvpn' ? fryvpnFundingAddress(health, lastError) : null
+  const fryvpnUri = id === 'fryvpn' ? fryvpnAlgorandUri(health, lastError) : null
+  const fryvpnGuidance = id === 'fryvpn' ? fryvpnFundingGuidance(health, lastError) : null
   const isSdk = tier === 'sdk'
   // F17: reward role (required vs boost) is independent of partner provenance.
   const isRequired = isRequiredIntegration(id)
@@ -339,7 +339,10 @@ export default function IntCard({ intg, onToggle, dockerNote, onForceReinstall, 
                 </span>
               )
             )}
-            {fryvpnAddr && fryvpnUri && reason && (st === 'err' || stLbl === 'Setup required' || stLbl === 'Upstream unreachable' || awaitsUserSetup(health)) && !startError && (
+            {fryvpnAddr && fryvpnUri && (
+              (reason && (st === 'err' || stLbl === 'Setup required' || stLbl === 'Upstream unreachable' || awaitsUserSetup(health)) && !startError) ||
+              Boolean(startError && enabled)
+            ) && (
               <div
                 data-testid={`fryvpn-fund-${id}`}
                 style={{
