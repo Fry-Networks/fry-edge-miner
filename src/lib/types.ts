@@ -215,26 +215,33 @@ export function sentinelFundingMinDvpn(health: HealthStatus): string | null {
 }
 
 // Fry dVPN node wallet Algorand address (58-char base32) extracted from
-// registration or heartbeat shortfall notices so the UI can show a CopyField
-// and scannable QR code instead of forcing manual copying from a sentence.
-export function fryvpnFundingAddress(health: HealthStatus): string | null {
-  const reason = unhealthyReason(health)
+// registration (`health: { Unhealthy: ... }`) or running-node heartbeat
+// shortfall notices (D-C4-2, delivered in `IntegrationStatus.error` while
+// `health` stays `'Healthy'` so PoC reward scalars remain untouched).
+function fryvpnFundingText(health: HealthStatus, error?: string | null): string | null {
+  const healthReason = unhealthyReason(health)
+  if (healthReason !== null) return healthReason
+  return error && error.trim().length > 0 ? error : null
+}
+
+export function fryvpnFundingAddress(health: HealthStatus, error?: string | null): string | null {
+  const reason = fryvpnFundingText(health, error)
   if (!reason || (!reason.includes('Fry dVPN') && !reason.includes('fryDVPN'))) {
     return null
   }
   return reason.match(/\bto ([A-Z2-7]{58})(?=[.,\s]|$)/)?.[1] ?? null
 }
 
-export function fryvpnFundingAmountAlgos(health: HealthStatus): string | null {
-  const reason = unhealthyReason(health)
-  if (!reason || !fryvpnFundingAddress(health)) return null
+export function fryvpnFundingAmountAlgos(health: HealthStatus, error?: string | null): string | null {
+  const reason = fryvpnFundingText(health, error)
+  if (!reason || !fryvpnFundingAddress(health, error)) return null
   return reason.match(/\bsend ([0-9]+(?:\.[0-9]+)?) ALGO to [A-Z2-7]{58}/i)?.[1] ?? null
 }
 
-export function fryvpnAlgorandUri(health: HealthStatus): string | null {
-  const addr = fryvpnFundingAddress(health)
+export function fryvpnAlgorandUri(health: HealthStatus, error?: string | null): string | null {
+  const addr = fryvpnFundingAddress(health, error)
   if (!addr) return null
-  const amountStr = fryvpnFundingAmountAlgos(health)
+  const amountStr = fryvpnFundingAmountAlgos(health, error)
   if (!amountStr) return `algorand://${addr}`
   const [whole, frac = ''] = amountStr.split('.')
   const padded = (frac + '000000').slice(0, 6)
@@ -244,9 +251,9 @@ export function fryvpnAlgorandUri(health: HealthStatus): string | null {
     : `algorand://${addr}`
 }
 
-export function fryvpnFundingGuidance(health: HealthStatus): string | null {
-  const reason = unhealthyReason(health)
-  if (!reason || !fryvpnFundingAddress(health)) return null
+export function fryvpnFundingGuidance(health: HealthStatus, error?: string | null): string | null {
+  const reason = fryvpnFundingText(health, error)
+  if (!reason || !fryvpnFundingAddress(health, error)) return null
   if (reason.includes('next heartbeat')) {
     return (
       'Unfunded Algorand node wallets start at 0 ALGO until your first deposit ' +
@@ -257,8 +264,9 @@ export function fryvpnFundingGuidance(health: HealthStatus): string | null {
   }
   return (
     'Unfunded Algorand node wallets start at 0 ALGO (explorers report "account not found" ' +
-    'until your first deposit >= 0.100 ALGO minimum balance). Optional: switch Fry dVPN ' +
-    'off to skip; Olostep alone earns the full base reward.'
+    'until your first deposit >= 0.100 ALGO minimum balance). After registration, heartbeats ' +
+    'use 0.001 ALGO every ~5 min (~0.288 ALGO/day), so adding an extra buffer avoids a ' +
+    'follow-up prompt. Optional: switch Fry dVPN off to skip; Olostep alone earns the full base reward.'
   )
 }
 
