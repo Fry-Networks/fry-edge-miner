@@ -88,6 +88,91 @@ pub(crate) fn current_rule_program(rule_name: &str) -> Option<String> {
     parse_rule_program(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// All 5 single-quote delimiters recognized by Windows PowerShell 5.1 & 7
+/// (`System.Management.Automation.Language.SpecialCharacters.IsSingleQuote`):
+/// ASCII `'` (U+0027) plus Unicode `‘` (U+2018), `’` (U+2019), `‚` (U+201A),
+/// and `‛` (U+201B). Every one is a valid Windows NTFS path character and
+/// terminates a single-quoted PowerShell string unless doubled.
+const PS_SINGLE_QUOTES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
+
+/// PowerShell single-quote escaping: doubles ALL 5 PowerShell single-quote
+/// delimiters (`'`, `\u{2018}`, `\u{2019}`, `\u{201A}`, `\u{201B}`), preventing
+/// CWE-78 string breakout and parse errors on NTFS paths containing curly or
+/// typographic quotes (e.g. `C:\Users\O’Brien\...`).
+pub(crate) fn ps_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if PS_SINGLE_QUOTES.contains(&ch) {
+            out.push(ch);
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Pure script builder for [`ensure_program_rules`]: returns `(inner, outer)`
+/// PowerShell scripts with full-argument `'program=...'` single-quoting and
+/// `-EncodedCommand` elevation framing.
+pub(crate) fn build_ensure_program_rules_scripts(
+    rule_name: &str,
+    program_str: &str,
+    transcript: &str,
+) -> (String, String) {
+    // PowerShell single-quoted strings escape all 5 single-quote delimiters by
+    // doubling them — required for paths containing spaces or quotes (e.g.
+    // C:\Users\O'Brien\Fry Edge Miner\… or C:\Users\O’Brien\…).
+    // Quote the ENTIRE `program=...` token so PowerShell does not split at spaces.
+    let netsh_cmds: Vec<String> = reconcile_commands(rule_name, program_str)
+        .into_iter()
+        .map(|argv| {
+            let quoted: Vec<String> = argv
+                .iter()
+                .map(|a| {
+                    if a.starts_with("program=")
+                        || a.contains(char::is_whitespace)
+                        || a.contains(PS_SINGLE_QUOTES)
+                    {
+                        ps_quote(a)
+                    } else {
+                        a.clone()
+                    }
+                })
+                .collect();
+            format!("netsh {}", quoted.join(" "))
+        })
+        .collect();
+    let netsh_script = netsh_cmds
+        .into_iter()
+        .enumerate()
+        .map(|(idx, cmd)| {
+            if idx == 0 {
+                format!("{cmd} | Out-Null; $LASTEXITCODE = 0")
+            } else {
+                format!("{cmd}; if ($LASTEXITCODE -ne 0) {{ $rc = $LASTEXITCODE }}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    // Inner elevated command; Start-Process -Wait keeps the outer (unelevated)
+    // powershell blocking until the elevated one exits. Pass via -EncodedCommand
+    // so Start-Process never splits/strips quotes across the UAC boundary.
+    let inner = format!(
+        "$rc = 0; Start-Transcript -Path {} | Out-Null; {}; Stop-Transcript | Out-Null; exit $rc",
+        ps_quote(transcript),
+        netsh_script
+    );
+    let quoted_inner = ps_quote(&inner);
+    let outer = format!(
+        "$ErrorActionPreference = 'Stop'; try {{ $c = {quoted_inner}; $e = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($c)); $p = Start-Process -FilePath powershell -ArgumentList '-NoProfile','-WindowStyle','Hidden','-EncodedCommand',$e -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($null -eq $p) {{ exit 3 }}; exit $p.ExitCode }} catch {{ exit 2 }}"
+    );
+    (inner, outer)
+}
+
 /// Ensure inbound+outbound allow rules exist for `program` under `rule_name`.
 /// No-op when the rule already points at this exact path. Rule creation needs
 /// elevation → ONE `RunAs` PowerShell shot (single UAC prompt), transcript to
@@ -113,42 +198,6 @@ pub fn ensure_program_rules(
         info!(rule = rule_name, program = %program_str, "Firewall rule missing — creating");
     }
 
-    // PowerShell single-quoted strings escape ' by doubling it — required for
-    // paths containing spaces or quotes (e.g. C:\Users\O'Brien\Fry Edge Miner\…).
-    // Quote the ENTIRE `program=...` token so PowerShell does not split at spaces.
-    let ps_quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
-    let netsh_cmds: Vec<String> = reconcile_commands(rule_name, &program_str)
-        .into_iter()
-        .map(|argv| {
-            let quoted: Vec<String> = argv
-                .iter()
-                .map(|a| {
-                    if a.starts_with("program=")
-                        || a.contains(char::is_whitespace)
-                        || a.contains('\'')
-                    {
-                        ps_quote(a)
-                    } else {
-                        a.clone()
-                    }
-                })
-                .collect();
-            format!("netsh {}", quoted.join(" "))
-        })
-        .collect();
-    let netsh_script = netsh_cmds
-        .into_iter()
-        .enumerate()
-        .map(|(idx, cmd)| {
-            if idx == 0 {
-                format!("{cmd} | Out-Null; $LASTEXITCODE = 0")
-            } else {
-                format!("{cmd}; if ($LASTEXITCODE -ne 0) {{ $rc = $LASTEXITCODE }}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-
     let log_dir = dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("FryEdgeMiner")
@@ -156,17 +205,10 @@ pub fn ensure_program_rules(
     let _ = std::fs::create_dir_all(&log_dir);
     let transcript = log_dir.join(format!("firewall-{}.log", chrono::Utc::now().timestamp()));
 
-    // Inner elevated command; Start-Process -Wait keeps the outer (unelevated)
-    // powershell blocking until the elevated one exits. Pass via -EncodedCommand
-    // so Start-Process never splits/strips quotes across the UAC boundary.
-    let inner = format!(
-        "$rc = 0; Start-Transcript -Path {} | Out-Null; {}; Stop-Transcript | Out-Null; exit $rc",
-        ps_quote(&transcript.display().to_string()),
-        netsh_script
-    );
-    let quoted_inner = ps_quote(&inner);
-    let outer = format!(
-        "$ErrorActionPreference = 'Stop'; try {{ $c = {quoted_inner}; $e = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($c)); $p = Start-Process -FilePath powershell -ArgumentList '-NoProfile','-WindowStyle','Hidden','-EncodedCommand',$e -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($null -eq $p) {{ exit 3 }}; exit $p.ExitCode }} catch {{ exit 2 }}"
+    let (_inner, outer) = build_ensure_program_rules_scripts(
+        rule_name,
+        &program_str,
+        &transcript.display().to_string(),
     );
 
     // B3: the prompt goes through the elevation gate, so FEM never raises UAC
@@ -225,8 +267,9 @@ pub fn delete_rules(
     if current_rule_program(rule_name).is_none() {
         return;
     }
+    let name_arg = ps_quote(&format!("name={rule_name}"));
     let outer = format!(
-        "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath netsh -ArgumentList 'advfirewall','firewall','delete','rule','name={rule_name}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($null -eq $p) {{ exit 3 }}; exit $p.ExitCode }} catch {{ exit 2 }}"
+        "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath netsh -ArgumentList 'advfirewall','firewall','delete','rule',{name_arg} -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($null -eq $p) {{ exit 3 }}; exit $p.ExitCode }} catch {{ exit 2 }}"
     );
     let attempt_key = format!("delete|{rule_name}");
     let outcome = crate::elevation_gate::run_elevated(purpose, &attempt_key, trigger, || {
@@ -267,7 +310,7 @@ pub(crate) enum RuleVerdict {
 /// netsh's labels and values are localized, so a netsh parse would never admit
 /// the rule on a non-English Windows. Any error exits 3 without `END`.
 pub(crate) fn rule_listing_script(rule_name: &str) -> String {
-    let name = format!("'{}'", rule_name.replace('\'', "''"));
+    let name = ps_quote(rule_name);
     format!(
         "$ErrorActionPreference = 'Stop'; try {{ \
          [Console]::OutputEncoding = [Text.Encoding]::UTF8; \
@@ -604,6 +647,112 @@ mod tests {
             assert!(add.contains(&r"program=C:\x\OlostepBrowser.exe".to_string()));
             assert!(add.contains(&"name=FEM-OlostepBrowser".to_string()));
         }
+    }
+
+    /// Simulate Windows PowerShell 5.1/7 `Tokenizer.ScanSingleQuotedString`
+    /// starting at `quoted[0]`: consumes the opening quote, unescapes any pair
+    /// of consecutive `PS_SINGLE_QUOTES` chars to the second char, and stops at
+    /// the first unpaired `PS_SINGLE_QUOTES` char.
+    fn ps_scan_single_quoted(quoted: &str) -> Option<(String, &str)> {
+        let mut chars = quoted.char_indices();
+        let (_, open) = chars.next()?;
+        if !PS_SINGLE_QUOTES.contains(&open) {
+            return None;
+        }
+        let mut out = String::new();
+        while let Some((idx, ch)) = chars.next() {
+            if PS_SINGLE_QUOTES.contains(&ch) {
+                let mut lookahead = chars.clone();
+                if let Some((_, next_ch)) = lookahead.next() {
+                    if PS_SINGLE_QUOTES.contains(&next_ch) {
+                        chars.next();
+                        out.push(next_ch);
+                        continue;
+                    }
+                }
+                let rest = &quoted[idx + ch.len_utf8()..];
+                return Some((out, rest));
+            }
+            out.push(ch);
+        }
+        None
+    }
+
+    #[test]
+    fn ps_quote_doubles_all_five_powershell_single_quote_delimiters() {
+        for q in PS_SINGLE_QUOTES {
+            let input = format!(r"C:\Users\O{q}Brien\frynode.exe");
+            let quoted = ps_quote(&input);
+            let doubled = format!("{q}{q}");
+            assert!(
+                quoted.contains(&doubled),
+                "delimiter U+{:04X} must be doubled in {quoted}",
+                q as u32
+            );
+            let (decoded, rest) =
+                ps_scan_single_quoted(&quoted).expect("must scan as one closed literal");
+            assert_eq!(rest, "", "must not break out early for U+{:04X}", q as u32);
+            assert_eq!(decoded, input);
+        }
+
+        let all_four_unicode = "a\u{2018}b\u{2019}c\u{201A}d\u{201B}e";
+        assert_eq!(
+            ps_quote(all_four_unicode),
+            "'a\u{2018}\u{2018}b\u{2019}\u{2019}c\u{201A}\u{201A}d\u{201B}\u{201B}e'"
+        );
+    }
+
+    #[test]
+    fn ensure_program_rules_scripts_escape_unicode_quotes_and_injection_payloads() {
+        let cases = [
+            "C:\\Users\\O\u{2019}Brien\\frynode.exe",
+            "C:\\Users\\foo\u{2019} ; calc.exe ; \u{2018}\\frynode.exe",
+            "C:\\Users\\\u{2018}\u{2019}\u{201A}\u{201B}\\Fry Edge Miner\\frynode.exe",
+        ];
+
+        for prog in cases {
+            let transcript =
+                "C:\\Users\\O\u{2019}Brien\\AppData\\Local\\FryEdgeMiner\\logs\\fw.log";
+            let (inner, outer) =
+                build_ensure_program_rules_scripts("FEM-FryNode", prog, transcript);
+
+            // Outer `$c = '...'` must round-trip `inner` verbatim without breakout.
+            let c_start = outer.find("$c = ").expect("outer assigns $c") + "$c = ".len();
+            let (decoded_inner, after_c) = ps_scan_single_quoted(&outer[c_start..])
+                .expect("outer $c literal must stay balanced");
+            assert_eq!(decoded_inner, inner);
+            assert!(
+                after_c.starts_with("; $e = [Convert]::ToBase64String"),
+                "payload broke out of outer $c literal: {after_c}"
+            );
+
+            // Inner `Start-Transcript -Path '...'` must round-trip `transcript` verbatim.
+            let tr_start = decoded_inner
+                .find("Start-Transcript -Path ")
+                .expect("transcript path")
+                + "Start-Transcript -Path ".len();
+            let (decoded_tr, after_tr) = ps_scan_single_quoted(&decoded_inner[tr_start..])
+                .expect("transcript path literal must stay balanced");
+            assert_eq!(decoded_tr, transcript);
+            assert!(after_tr.starts_with(" | Out-Null;"));
+
+            // Inner `'program=...'` must round-trip `program=<prog>` verbatim with zero breakout.
+            let prog_start = decoded_inner.find("'program=").expect("quoted program arg");
+            let (decoded_prog, after_prog) = ps_scan_single_quoted(&decoded_inner[prog_start..])
+                .expect("program literal must stay balanced");
+            assert_eq!(decoded_prog, format!("program={prog}"));
+            assert!(
+                after_prog.starts_with(" enable=yes profile=any"),
+                "payload broke out of inner program arg: {after_prog}"
+            );
+        }
+
+        // `rule_listing_script` must also escape Unicode single quotes cleanly.
+        let listing = rule_listing_script("O\u{2019}Brien");
+        assert!(
+            listing.contains("-DisplayName 'O\u{2019}\u{2019}Brien'"),
+            "rule_listing_script must double U+2019: {listing}"
+        );
     }
 }
 

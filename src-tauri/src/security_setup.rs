@@ -104,11 +104,30 @@ pub(crate) fn check_hardening(
     (decision, recipe)
 }
 
-/// PowerShell single-quote escaping (double the `'`), same helper as
-/// `firewall::ensure_program_rules` uses for the identical reason (paths
-/// containing quotes).
+/// All 5 single-quote delimiters recognized by Windows PowerShell 5.1 & 7
+/// (`System.Management.Automation.Language.SpecialCharacters.IsSingleQuote`):
+/// ASCII `'` (U+0027) plus Unicode `‘` (U+2018), `’` (U+2019), `‚` (U+201A),
+/// and `‛` (U+201B). Every one is a valid Windows NTFS path character and
+/// terminates a single-quoted PowerShell string unless doubled.
+const PS_SINGLE_QUOTES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
+
+/// PowerShell single-quote escaping: doubles ALL 5 PowerShell single-quote
+/// delimiters (`'`, `\u{2018}`, `\u{2019}`, `\u{201A}`, `\u{201B}`), preventing
+/// CWE-78 string breakout and parse errors on NTFS paths containing curly or
+/// typographic quotes (e.g. `C:\Users\O’Brien\...`).
 fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if PS_SINGLE_QUOTES.contains(&ch) {
+            out.push(ch);
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// The FEM-FryNode firewall reconcile commands, each as one PowerShell-ready
@@ -146,7 +165,7 @@ pub(crate) fn firewall_reconcile_commands_ps(frynode_path: &Path) -> Vec<String>
                 .map(|a| {
                     if a.starts_with("program=")
                         || a.contains(char::is_whitespace)
-                        || a.contains('\'')
+                        || a.contains(PS_SINGLE_QUOTES)
                     {
                         ps_quote(a)
                     } else {
@@ -482,6 +501,116 @@ mod tests {
     fn any_other_nonzero_exit_code_is_a_failure() {
         assert!(hardening_outcome(Some(1), true).is_err());
         assert!(hardening_outcome(Some(1603), false).is_err());
+    }
+
+    // --- CWE-78 fix: all 5 PowerShell single-quote delimiters ---------------
+
+    /// Simulate Windows PowerShell 5.1/7 `Tokenizer.ScanSingleQuotedString`
+    /// starting at `quoted[0]`: consumes the opening quote, unescapes any pair
+    /// of consecutive `PS_SINGLE_QUOTES` chars to the second char, and stops at
+    /// the first unpaired `PS_SINGLE_QUOTES` char. Returns `(decoded, rest)`.
+    fn ps_scan_single_quoted(quoted: &str) -> Option<(String, &str)> {
+        let mut chars = quoted.char_indices();
+        let (_, open) = chars.next()?;
+        if !PS_SINGLE_QUOTES.contains(&open) {
+            return None;
+        }
+        let mut out = String::new();
+        while let Some((idx, ch)) = chars.next() {
+            if PS_SINGLE_QUOTES.contains(&ch) {
+                let mut lookahead = chars.clone();
+                if let Some((_, next_ch)) = lookahead.next() {
+                    if PS_SINGLE_QUOTES.contains(&next_ch) {
+                        chars.next();
+                        out.push(next_ch);
+                        continue;
+                    }
+                }
+                let rest = &quoted[idx + ch.len_utf8()..];
+                return Some((out, rest));
+            }
+            out.push(ch);
+        }
+        None
+    }
+
+    #[test]
+    fn ps_quote_doubles_all_five_powershell_single_quote_delimiters() {
+        for q in PS_SINGLE_QUOTES {
+            let input = format!(r"C:\Users\O{q}Brien\frynode.exe");
+            let quoted = ps_quote(&input);
+            let doubled = format!("{q}{q}");
+            assert!(
+                quoted.contains(&doubled),
+                "delimiter U+{:04X} must be doubled in {quoted}",
+                q as u32
+            );
+            let (decoded, rest) =
+                ps_scan_single_quoted(&quoted).expect("must scan as one closed literal");
+            assert_eq!(rest, "", "must not break out early for U+{:04X}", q as u32);
+            assert_eq!(decoded, input);
+        }
+
+        let all_four_unicode = "a\u{2018}b\u{2019}c\u{201A}d\u{201B}e";
+        let quoted = ps_quote(all_four_unicode);
+        assert_eq!(
+            quoted,
+            "'a\u{2018}\u{2018}b\u{2019}\u{2019}c\u{201A}\u{201A}d\u{201B}\u{201B}e'"
+        );
+        let (decoded, rest) = ps_scan_single_quoted(&quoted).expect("closed literal");
+        assert_eq!(rest, "");
+        assert_eq!(decoded, all_four_unicode);
+    }
+
+    #[test]
+    fn unicode_apostrophe_path_and_injection_payload_are_safely_escaped() {
+        let curly_path = PathBuf::from("C:\\Users\\O\u{2019}Brien\\frynode.exe");
+        let injection_path =
+            PathBuf::from("C:\\Users\\foo\u{2019} ; calc.exe ; \u{2018}\\frynode.exe");
+
+        for path in [&curly_path, &injection_path] {
+            let inner = build_elevated_hardening_script(path);
+            let expected_prog_literal = ps_quote(&format!("program={}", path.to_string_lossy()));
+            assert!(
+                inner.contains(&expected_prog_literal),
+                "elevated script must safely quote {path:?}: {inner}"
+            );
+
+            // Outer script embeds `$c = <ps_quote(inner)>`; PowerShell's outer
+            // single-quote scan must recover `inner` verbatim without breakout.
+            let outer = build_outer_elevation_script(&inner);
+            let c_start = outer.find("$c = ").expect("outer assigns $c") + "$c = ".len();
+            let (decoded_inner, after_c) = ps_scan_single_quoted(&outer[c_start..])
+                .expect("outer $c literal must stay balanced and never break out");
+            assert_eq!(decoded_inner, inner);
+            assert!(
+                after_c.starts_with("; $e = [Convert]::ToBase64String"),
+                "payload broke out of $c literal: {after_c}"
+            );
+
+            // Every `'program=...'` literal inside `inner` must also scan cleanly
+            // back to the exact `program=<path>` argument with zero breakout.
+            let prog_at = decoded_inner
+                .find("'program=")
+                .expect("inner contains quoted program arg");
+            let (decoded_arg, after_arg) = ps_scan_single_quoted(&decoded_inner[prog_at..])
+                .expect("inner program literal must stay balanced");
+            assert_eq!(decoded_arg, format!("program={}", path.to_string_lossy()));
+            assert!(
+                after_arg.starts_with(" enable=yes profile=any"),
+                "payload broke out of inner program arg: {after_arg}"
+            );
+        }
+
+        // Manual command for the curly-apostrophe user path must also double U+2019.
+        let manual = manual_hardening_command(
+            &PathBuf::from("C:\\Users\\O\u{2019}Brien\\Fry Edge Miner"),
+            &["fry-edge-miner.exe", "frynode.exe"],
+        );
+        assert!(
+            manual.contains("O\u{2019}\u{2019}Brien"),
+            "manual command must double U+2019: {manual}"
+        );
     }
 }
 
