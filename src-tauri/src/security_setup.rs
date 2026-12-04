@@ -133,6 +133,53 @@ fn firewall_reconcile_commands(frynode_path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// PowerShell-ready `netsh ...` commands where the ENTIRE `program=...`
+/// argument (or any argument with spaces/quotes) is single-quoted so
+/// PowerShell passes a single `program=<path>` argument to `netsh.exe` instead
+/// of splitting `program='C:\...\Fry Edge Miner\...'` on spaces.
+pub(crate) fn firewall_reconcile_commands_ps(frynode_path: &Path) -> Vec<String> {
+    firewall::reconcile_commands("FEM-FryNode", &frynode_path.to_string_lossy())
+        .into_iter()
+        .map(|argv| {
+            let quoted: Vec<String> = argv
+                .iter()
+                .map(|a| {
+                    if a.starts_with("program=")
+                        || a.contains(char::is_whitespace)
+                        || a.contains('\'')
+                    {
+                        ps_quote(a)
+                    } else {
+                        a.clone()
+                    }
+                })
+                .collect();
+            format!("netsh {}", quoted.join(" "))
+        })
+        .collect()
+}
+
+/// Build the elevated inner script actually executed by `run_hardening_elevated`.
+/// Uses full-argument PowerShell single-quoting (`'program=...'`) so install
+/// paths with spaces (`Fry Edge Miner`) or apostrophes (`O'Brien`) are never
+/// split by PowerShell's argument-mode tokenizer, clears any exit code from
+/// deleting an absent rule, and propagates any `add rule` failure loudly.
+pub(crate) fn build_elevated_hardening_script(frynode_path: &Path) -> String {
+    let cmds = firewall_reconcile_commands_ps(frynode_path);
+    let mut parts = Vec::with_capacity(cmds.len() + 1);
+    for (idx, cmd) in cmds.into_iter().enumerate() {
+        if idx == 0 {
+            parts.push(format!("{cmd} | Out-Null; $LASTEXITCODE = 0"));
+        } else {
+            parts.push(format!(
+                "{cmd}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}"
+            ));
+        }
+    }
+    parts.push("exit 0".to_string());
+    parts.join("; ")
+}
+
 /// Build the elevated inner script: the frynode firewall rule reconcile.
 /// FEM no longer writes Microsoft Defender exclusions (operator-approved spec
 /// change). `install_dir`/`exe_names` are kept for signature stability.
@@ -163,13 +210,16 @@ pub fn build_hardening_script(
 /// `$ErrorActionPreference = 'Stop'` promotes that error to terminating
 /// (caught below, exit 2); the explicit `$null` guard (exit 3) is defense in
 /// depth for any other path that could leave `$p` unset.
+///
+/// Discord Bug #8 fix: `inner` is stored verbatim in a PowerShell single-quoted
+/// literal `$c` (so `$`, quotes, spaces, and special path characters are never
+/// mangled by outer expansion) and passed to the elevated child via
+/// `-EncodedCommand` (UTF-16LE base64) so `Start-Process` / `ShellExecuteEx`
+/// never splits or strips quotes across the elevation boundary.
 fn build_outer_elevation_script(inner: &str) -> String {
-    let escaped = inner
-        .replace('`', "``")
-        .replace('"', "`\"")
-        .replace('$', "`$");
+    let quoted_inner = ps_quote(inner);
     format!(
-        "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath powershell -ArgumentList '-NoProfile','-WindowStyle','Hidden','-Command',\"{escaped}\" -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($null -eq $p) {{ exit 3 }}; exit $p.ExitCode }} catch {{ exit 2 }}"
+        "$ErrorActionPreference = 'Stop'; try {{ $c = {quoted_inner}; $e = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($c)); $p = Start-Process -FilePath powershell -ArgumentList '-NoProfile','-WindowStyle','Hidden','-EncodedCommand',$e -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($null -eq $p) {{ exit 3 }}; exit $p.ExitCode }} catch {{ exit 2 }}"
     )
 }
 
@@ -206,14 +256,14 @@ pub(crate) fn hardening_outcome(exit_code: Option<i32>, rule_present: bool) -> R
 /// `version` is the attempt key: a NEW version to harden is a new request and
 /// gets its own single attempt, which is what the pre-update re-assert needs.
 pub(crate) fn run_hardening_elevated(
-    install_dir: &Path,
-    exe_names: &[&str],
+    _install_dir: &Path,
+    _exe_names: &[&str],
     frynode_path: &Path,
     version: &str,
     trigger: ElevationTrigger,
 ) -> Result<(), ElevationSkipped> {
     elevation_gate::run_elevated("hardening", version, trigger, || {
-        let inner = build_hardening_script(install_dir, exe_names, frynode_path);
+        let inner = build_elevated_hardening_script(frynode_path);
         let outer = build_outer_elevation_script(&inner);
 
         let out = crate::supervisor::platform::command("powershell")
@@ -264,7 +314,7 @@ pub(crate) fn run_hardening_elevated(
 /// `install_dir\resources\frynode.exe`, so it is derived here.
 pub fn manual_hardening_command(install_dir: &Path, _exe_names: &[&str]) -> String {
     let frynode_path = install_dir.join("resources").join("frynode.exe");
-    firewall_reconcile_commands(&frynode_path).join("; ")
+    firewall_reconcile_commands_ps(&frynode_path).join("; ")
 }
 
 #[cfg(test)]

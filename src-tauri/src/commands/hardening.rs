@@ -13,7 +13,119 @@
 //! `run_hardening_elevated` with `ElevationTrigger::UserClick`. It is the
 //! ONLY hardening call site that does.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+
 use crate::elevation_gate::ElevationTrigger;
+use crate::integrations::{HealthStatus, IntegrationRegistry};
+use crate::supervisor::health::HealthEvent;
+
+/// Discord Bug #8: after elevated hardening succeeds, immediately unpark
+/// `fryvpn`, clear any stale "Awaiting administrator action" health state,
+/// emit UI refresh events (`hardening-cleared` + `integrations-updated`), and
+/// trigger an immediate `fryvpn` start + health re-check so the card transitions
+/// off "Setup required" right away instead of staying stuck until the next 30s
+/// supervisor cycle.
+pub(crate) async fn post_hardening_unpark_and_start(
+    registry: Arc<Mutex<IntegrationRegistry>>,
+    last_health: Arc<RwLock<HashMap<String, HealthStatus>>>,
+    last_integration_error: Arc<RwLock<HashMap<String, Option<String>>>>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    crate::integrations::fryvpn::clear_rule_park_if_admitted();
+    crate::events::emit(
+        "hardening-cleared",
+        serde_json::json!({ "purpose": "hardening" }),
+    );
+
+    let fryvpn = {
+        let reg = registry.lock().ok()?;
+        if reg.is_enabled("fryvpn") {
+            reg.get("fryvpn")
+        } else {
+            None
+        }
+    };
+
+    let Some(integration) = fryvpn else {
+        crate::events::emit(
+            "integrations-updated",
+            serde_json::json!({ "reason": "hardening-cleared" }),
+        );
+        return None;
+    };
+
+    let already_healthy = last_health
+        .read()
+        .ok()
+        .and_then(|m| m.get("fryvpn").cloned())
+        .is_some_and(|h| matches!(h, HealthStatus::Healthy));
+
+    if let Ok(mut errs) = last_integration_error.write() {
+        errs.remove("fryvpn");
+    }
+
+    if already_healthy {
+        crate::events::emit(
+            "integrations-updated",
+            serde_json::json!({ "reason": "hardening-cleared", "integration_id": "fryvpn" }),
+        );
+        return None;
+    }
+
+    if let Ok(mut map) = last_health.write() {
+        map.insert("fryvpn".to_string(), HealthStatus::Starting);
+    }
+    crate::events::emit(
+        "health-event",
+        HealthEvent {
+            integration_id: "fryvpn".to_string(),
+            status: HealthStatus::Starting,
+            restart_count: 0,
+        },
+    );
+    crate::events::emit(
+        "integrations-updated",
+        serde_json::json!({ "reason": "hardening-cleared", "integration_id": "fryvpn" }),
+    );
+
+    Some(tokio::spawn(async move {
+        match integration.start().await {
+            Ok(()) => {
+                let status = integration.health_check().await;
+                if let Ok(mut map) = last_health.write() {
+                    map.insert("fryvpn".to_string(), status.clone());
+                }
+                crate::events::emit(
+                    "health-event",
+                    HealthEvent {
+                        integration_id: "fryvpn".to_string(),
+                        status,
+                        restart_count: 0,
+                    },
+                );
+            }
+            Err(e) => {
+                let status = HealthStatus::Unhealthy(format!("Start failed: {e}"));
+                tracing::warn!(error = %e, "Immediate fryDVPN start after hardening failed");
+                if let Ok(mut map) = last_health.write() {
+                    map.insert("fryvpn".to_string(), status.clone());
+                }
+                crate::events::emit(
+                    "health-event",
+                    HealthEvent {
+                        integration_id: "fryvpn".to_string(),
+                        status,
+                        restart_count: 0,
+                    },
+                );
+            }
+        }
+        crate::events::emit(
+            "integrations-updated",
+            serde_json::json!({ "reason": "hardening-cleared", "integration_id": "fryvpn" }),
+        );
+    }))
+}
 
 /// BUG LOOP 2 (BLOCKING): the boot pass's Automatic refusal publishes into
 /// `elevation_gate::blocked_reasons()` (via `run_elevated`'s own
@@ -40,7 +152,10 @@ pub async fn get_hardening_status() -> Result<Option<String>, String> {
 #[tauri::command]
 pub async fn retry_hardening(state: tauri::State<'_, crate::AppState>) -> Result<(), String> {
     let config = state.config.clone();
-    tokio::task::block_in_place(move || {
+    let registry = state.registry.clone();
+    let last_health = state.last_health.clone();
+    let last_integration_error = state.last_integration_error.clone();
+    let res = tokio::task::block_in_place(move || {
         if crate::elevation_gate::is_elevation_in_flight() {
             return Err(
                 "Another administrator prompt is still open — finish or cancel it first"
@@ -101,9 +216,19 @@ pub async fn retry_hardening(state: tauri::State<'_, crate::AppState>) -> Result
                 Err(e.to_string())
             }
         }
-    })
+    });
+
+    if res.is_ok() {
+        let _ =
+            post_hardening_unpark_and_start(registry, last_health, last_integration_error).await;
+    }
+    res
 }
 
 #[cfg(test)]
 #[path = "hardening_user_click_tests.rs"]
 mod hardening_user_click_tests;
+
+#[cfg(test)]
+#[path = "hardening_retry_unpark_discord8_tests.rs"]
+mod hardening_retry_unpark_discord8_tests;

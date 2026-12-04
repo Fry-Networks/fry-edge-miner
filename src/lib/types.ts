@@ -224,12 +224,24 @@ function fryvpnFundingText(health: HealthStatus, error?: string | null): string 
   return error && error.trim().length > 0 ? error : null
 }
 
+/**
+ * Strip surrounding whitespace and trailing sentence punctuation (`.`, `,`, `;`, `:`, `)`)
+ * from an Algorand address so copying/scanning never passes a trailing period that
+ * causes wallets/exchanges to reject the transfer with "not available address".
+ */
+export function sanitizeAlgorandAddress(raw: string | null | undefined): string | null {
+  if (!raw) return null
+  const cleaned = raw.trim().replace(/[.,;:)]+$/, '')
+  return /^[A-Z2-7]{58}$/.test(cleaned) ? cleaned : null
+}
+
 export function fryvpnFundingAddress(health: HealthStatus, error?: string | null): string | null {
   const reason = fryvpnFundingText(health, error)
   if (!reason || (!reason.includes('Fry dVPN') && !reason.includes('fryDVPN'))) {
     return null
   }
-  return reason.match(/\bto ([A-Z2-7]{58})(?=[.,\s]|$)/)?.[1] ?? null
+  const matched = reason.match(/\bto ([A-Z2-7]{58})(?=[.,\s]|$)/)?.[1] ?? null
+  return sanitizeAlgorandAddress(matched)
 }
 
 export function fryvpnFundingAmountAlgos(health: HealthStatus, error?: string | null): string | null {
@@ -251,6 +263,42 @@ export function fryvpnAlgorandUri(health: HealthStatus, error?: string | null): 
     : `algorand://${addr}`
 }
 
+export interface FryvpnTopupPreset {
+  readonly id: '0.5' | '1.0'
+  readonly label: string
+  readonly algo: string
+  readonly microAlgos: number
+  readonly runwayLabel: string
+}
+
+/**
+ * Recommended multi-day ALGO top-up presets (Discord Bug #9) covering ~1.7–3.5
+ * days of heartbeats (0.001 ALGO every ~5 min = ~0.288 ALGO/day) and staying
+ * well above exchange/wallet dust transfer minimums.
+ */
+export const RECOMMENDED_TOPUP_PRESETS: readonly FryvpnTopupPreset[] = [
+  { id: '0.5', label: '0.5 ALGO', algo: '0.5', microAlgos: 500_000, runwayLabel: '~1.7 days' },
+  { id: '1.0', label: '1.0 ALGO', algo: '1.0', microAlgos: 1_000_000, runwayLabel: '~3.5 days' },
+]
+
+export function fryvpnRecommendedTopupUri(address: string, microAlgos: number): string | null {
+  const clean = sanitizeAlgorandAddress(address)
+  if (!clean) return null
+  if (!Number.isFinite(microAlgos) || !Number.isInteger(microAlgos) || microAlgos <= 0) {
+    return `algorand://${clean}`
+  }
+  return `algorand://${clean}?amount=${microAlgos}`
+}
+
+export function fryvpnDustAndAddressHint(health: HealthStatus, error?: string | null): string | null {
+  if (!fryvpnFundingAddress(health, error)) return null
+  return (
+    'Use the Copy button above for the bare 58-character address (no trailing period) so wallets do not say ' +
+    '"not available address". Exchanges and wallets often reject 0.001 ALGO dust sends — pick 0.5 or 1.0 ALGO ' +
+    '(~1.7–3.5 days of heartbeats) for a smooth top-up.'
+  )
+}
+
 export function fryvpnFundingGuidance(health: HealthStatus, error?: string | null): string | null {
   const reason = fryvpnFundingText(health, error)
   if (!reason || !fryvpnFundingAddress(health, error)) return null
@@ -268,6 +316,122 @@ export function fryvpnFundingGuidance(health: HealthStatus, error?: string | nul
     'use 0.001 ALGO every ~5 min (~0.288 ALGO/day), so adding an extra buffer avoids a ' +
     'follow-up prompt. Optional: switch Fry dVPN off to skip; Olostep alone earns the full base reward.'
   )
+}
+
+export interface ReportingStatusLike {
+  registered: boolean
+  last_tick_at?: string | null
+  last_poc_ok_at?: string | null
+  last_poc_error?: string | null
+  consecutive_poc_failures: number
+  lease_active: boolean
+  lease_error?: string | null
+}
+
+export interface PocConnectivityBanner {
+  severity: 'error' | 'warn'
+  headline: string
+  detail: string
+  lastPocSuccessAt: string | null
+  consecutivePocFailures: number
+  lastPocError: string | null
+  algodIssue: string | null
+}
+
+const ALGOD_CONNECTIVITY_RE =
+  /algod unreachable|could not read this device's wallet balance|mainnet-api\.algonode\.cloud|mainnet-api\.4160\.nodely\.dev|lookup [^\s]+algonode[^\s]*: no such host|failed to lookup address information/i
+
+/**
+ * Discord Bug #7: inspect enabled integrations for Algorand RPC DNS or
+ * connectivity failures (such as `lookup mainnet-api.algonode.cloud: no such host`).
+ */
+export function extractAlgodConnectivityIssue(
+  integrations: ReadonlyArray<{ id: string; enabled: boolean; health: HealthStatus; error?: string | null }>,
+): string | null {
+  for (const intg of integrations) {
+    if (!intg.enabled) continue
+    const texts = [unhealthyReason(intg.health), intg.error ?? null].filter(
+      (s): s is string => Boolean(s && s.trim().length > 0),
+    )
+    for (const txt of texts) {
+      if (ALGOD_CONNECTIVITY_RE.test(txt)) {
+        const hostMatch = txt.match(/mainnet-api\.[a-z0-9.-]+/i)?.[0]
+        const hostNote = hostMatch ? ` (${hostMatch})` : ''
+        return `Algorand RPC DNS/connectivity error${hostNote} — check DNS, firewall, or internet access while automatic fallback retries.`
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Discord Bug #7: derive an actionable PoC / Algod connectivity banner so FEM
+ * never looks 100% green/silent while PoC heartbeats are failing after retry.
+ */
+export function derivePocConnectivityBanner(
+  reporting: ReportingStatusLike | null | undefined,
+  algodIssue: string | null = null,
+): PocConnectivityBanner | null {
+  const registered = Boolean(reporting?.registered)
+  const failures = reporting?.consecutive_poc_failures ?? 0
+  const lastPocError = reporting?.last_poc_error ?? null
+  const leaseFailed = registered && !reporting?.lease_active && Boolean(reporting?.lease_error)
+  const lastPocSuccessAt = reporting?.last_poc_ok_at ?? null
+
+  if (registered && (failures >= 2 || leaseFailed)) {
+    return {
+      severity: 'error',
+      headline: 'Cannot reach Fry server — dashboard will show Inactive until connectivity is restored',
+      detail: lastPocError || reporting?.lease_error || 'PoC submission failed after retry.',
+      lastPocSuccessAt,
+      consecutivePocFailures: failures,
+      lastPocError,
+      algodIssue,
+    }
+  }
+
+  if (registered && failures >= 1) {
+    return {
+      severity: 'warn',
+      headline:
+        'PoC submission failed after retry — retrying automatically; dashboard will show Inactive if connectivity is not restored',
+      detail: lastPocError || 'PoC heartbeat request failed.',
+      lastPocSuccessAt,
+      consecutivePocFailures: failures,
+      lastPocError,
+      algodIssue,
+    }
+  }
+
+  if (algodIssue) {
+    return {
+      severity: 'warn',
+      headline: 'Algorand RPC connectivity degraded',
+      detail: algodIssue,
+      lastPocSuccessAt,
+      consecutivePocFailures: failures,
+      lastPocError,
+      algodIssue,
+    }
+  }
+
+  return null
+}
+
+/**
+ * Combine base TopBar connectivity with live PoC heartbeat health so the header
+ * badge never claims green "Connected" while heartbeats are failing.
+ */
+export function effectiveTopBarConnectivity(
+  base: 'connected' | 'degraded' | 'disconnected',
+  reporting: ReportingStatusLike | null | undefined,
+): 'connected' | 'degraded' | 'disconnected' {
+  if (base === 'disconnected') return 'disconnected'
+  if (!reporting?.registered) return base
+  const leaseFailed = !reporting.lease_active && Boolean(reporting.lease_error)
+  if (reporting.consecutive_poc_failures >= 2 || leaseFailed) return 'disconnected'
+  if (reporting.consecutive_poc_failures >= 1) return 'degraded'
+  return base
 }
 
 /** Where the scrubbed debug logs go, and whether anything is going there. */

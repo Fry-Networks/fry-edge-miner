@@ -1,5 +1,4 @@
 use crate::integrations::reward_model;
-use chrono::Local;
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 
@@ -254,13 +253,14 @@ pub async fn get_reward_summary(
     })
 }
 
-#[tauri::command]
-pub async fn get_poc_slots(
+/// Load the 144 UTC PoC slots for `date` (defaulting to today's UTC date key so
+/// slot indices `0..143` align 1:1 with `poc::reporter::current_slot_number()`).
+pub(crate) fn load_poc_slots_for_date(
+    poc_cache: &crate::poc::cache::PocCache,
     date: Option<String>,
-    state: tauri::State<'_, crate::AppState>,
 ) -> Result<Vec<crate::poc::PocSlot>, String> {
-    let date = date.unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
-    let cached = state.poc_cache.load(&date).map_err(|e| e.to_string())?;
+    let date = date.unwrap_or_else(crate::poc::cache::PocCache::utc_today);
+    let cached = poc_cache.load(&date).map_err(|e| e.to_string())?;
 
     let mut by_index: std::collections::HashMap<u32, crate::poc::PocSlot> =
         std::collections::HashMap::new();
@@ -298,4 +298,12 @@ pub async fn get_poc_slots(
         }));
     }
     Ok(slots)
+}
+
+#[tauri::command]
+pub async fn get_poc_slots(
+    date: Option<String>,
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<Vec<crate::poc::PocSlot>, String> {
+    load_poc_slots_for_date(&state.poc_cache, date)
 }

@@ -145,7 +145,22 @@ export default function Rewards() {
           }}
         >
           <div>
-            <div style={{ fontFamily: 'var(--fh)', fontWeight: 600, fontSize: 12, color: 'var(--txt)' }}>PoC Heatmap — 6 gates × 24 hours</div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <div style={{ fontFamily: 'var(--fh)', fontWeight: 600, fontSize: 12, color: 'var(--txt)' }}>PoC Heatmap — 6 gates × 24 hours</div>
+              <span
+                data-testid="poc-heatmap-tz"
+                style={{
+                  fontFamily: 'var(--fm)',
+                  fontSize: 9,
+                  color: 'var(--t2)',
+                  background: 'var(--s3)',
+                  padding: '1px 5px',
+                  borderRadius: 'var(--radsm)'
+                }}
+              >
+                00h–23h UTC
+              </span>
+            </div>
             <div style={{ fontFamily: 'var(--fb)', fontSize: 11, color: 'var(--t2)' }}>Today · {GATES.join(' · ')}</div>
           </div>
           <div style={{ display: 'flex', gap: 10 }}>
@@ -182,6 +197,7 @@ export default function Rewards() {
                     return (
                       <div
                         key={`${g}-${h}`}
+                        title={`${g} · ${String(h).padStart(2, '0')}:00–${String(h).padStart(2, '0')}:59 UTC — ${pass ? 'pass' : 'pending'}`}
                         style={{
                           height: 10,
                           borderRadius: 1,

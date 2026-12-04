@@ -114,26 +114,37 @@ pub fn ensure_program_rules(
     }
 
     // PowerShell single-quoted strings escape ' by doubling it — required for
-    // paths containing quotes (e.g. C:\Users\O'Brien\…).
+    // paths containing spaces or quotes (e.g. C:\Users\O'Brien\Fry Edge Miner\…).
+    // Quote the ENTIRE `program=...` token so PowerShell does not split at spaces.
     let ps_quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
-    let netsh_script = reconcile_commands(rule_name, &program_str)
+    let netsh_cmds: Vec<String> = reconcile_commands(rule_name, &program_str)
         .into_iter()
         .map(|argv| {
             let quoted: Vec<String> = argv
                 .iter()
                 .map(|a| {
-                    if a.starts_with("program=") {
-                        format!(
-                            "{}={}",
-                            "program",
-                            ps_quote(a.trim_start_matches("program="))
-                        )
+                    if a.starts_with("program=")
+                        || a.contains(char::is_whitespace)
+                        || a.contains('\'')
+                    {
+                        ps_quote(a)
                     } else {
                         a.clone()
                     }
                 })
                 .collect();
             format!("netsh {}", quoted.join(" "))
+        })
+        .collect();
+    let netsh_script = netsh_cmds
+        .into_iter()
+        .enumerate()
+        .map(|(idx, cmd)| {
+            if idx == 0 {
+                format!("{cmd} | Out-Null; $LASTEXITCODE = 0")
+            } else {
+                format!("{cmd}; if ($LASTEXITCODE -ne 0) {{ $rc = $LASTEXITCODE }}")
+            }
         })
         .collect::<Vec<_>>()
         .join("; ");
@@ -146,15 +157,16 @@ pub fn ensure_program_rules(
     let transcript = log_dir.join(format!("firewall-{}.log", chrono::Utc::now().timestamp()));
 
     // Inner elevated command; Start-Process -Wait keeps the outer (unelevated)
-    // powershell blocking until the elevated one exits.
+    // powershell blocking until the elevated one exits. Pass via -EncodedCommand
+    // so Start-Process never splits/strips quotes across the UAC boundary.
     let inner = format!(
-        "Start-Transcript -Path {} | Out-Null; {}; Stop-Transcript | Out-Null",
+        "$rc = 0; Start-Transcript -Path {} | Out-Null; {}; Stop-Transcript | Out-Null; exit $rc",
         ps_quote(&transcript.display().to_string()),
         netsh_script
     );
+    let quoted_inner = ps_quote(&inner);
     let outer = format!(
-        "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath powershell -ArgumentList '-NoProfile','-WindowStyle','Hidden','-Command',\"{}\" -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($null -eq $p) {{ exit 3 }}; exit $p.ExitCode }} catch {{ exit 2 }}",
-        inner.replace('"', "`\"")
+        "$ErrorActionPreference = 'Stop'; try {{ $c = {quoted_inner}; $e = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($c)); $p = Start-Process -FilePath powershell -ArgumentList '-NoProfile','-WindowStyle','Hidden','-EncodedCommand',$e -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($null -eq $p) {{ exit 3 }}; exit $p.ExitCode }} catch {{ exit 2 }}"
     );
 
     // B3: the prompt goes through the elevation gate, so FEM never raises UAC
@@ -366,16 +378,23 @@ fn profile_covers(profile: &str, active: &[&str]) -> bool {
 }
 
 /// PURE (D-C5-2): a program path in the one spelling rule and binary are
-/// compared in.
+/// compared in. When the expanded path exists on disk, canonicalize it first
+/// so Windows 8.3 short paths (`FRYEDG~1`) match their full long paths.
 pub(crate) fn normalize_program(program: &str) -> String {
-    normalize_program_with(program, |name| std::env::var(name).ok())
+    let pre = normalize_program_with(program, |name| std::env::var(name).ok());
+    if let Ok(canon) = std::fs::canonicalize(&pre) {
+        normalize_program_with(&canon.to_string_lossy(), |name| std::env::var(name).ok())
+    } else {
+        pre
+    }
 }
 
 /// `normalize_program` with the environment injected: surrounding quotes and
 /// spaces dropped, `%VAR%` expanded, `/` read as `\`, the `\\?\` prefix
-/// dropped, and case folded, as Windows paths compare.
+/// dropped, duplicate/trailing separators cleaned, and case folded, as Windows
+/// paths compare.
 fn normalize_program_with(program: &str, env: impl Fn(&str) -> Option<String>) -> String {
-    let mut rest = program.trim().trim_matches('"');
+    let mut rest = program.trim().trim_matches('"').trim_matches('\'');
     let mut expanded = String::new();
     while let Some(start) = rest.find('%') {
         let Some(len) = rest[start + 1..].find('%') else {
@@ -391,10 +410,22 @@ fn normalize_program_with(program: &str, env: impl Fn(&str) -> Option<String>) -
     }
     expanded.push_str(rest);
     let slashed = expanded.replace('/', "\\");
-    slashed
-        .strip_prefix("\\\\?\\")
-        .unwrap_or(&slashed)
-        .to_lowercase()
+    let stripped = slashed.strip_prefix("\\\\?\\").unwrap_or(&slashed);
+    let mut collapsed = String::with_capacity(stripped.len());
+    let mut prev_slash = false;
+    for (idx, ch) in stripped.chars().enumerate() {
+        if ch == '\\' {
+            // Preserve a leading UNC `\\` prefix while collapsing interior `\\`.
+            if idx <= 1 || !prev_slash {
+                collapsed.push(ch);
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    collapsed.trim_end_matches('\\').to_lowercase()
 }
 
 /// Native Win32 `netsh advfirewall firewall show rule ... verbose` parser.
