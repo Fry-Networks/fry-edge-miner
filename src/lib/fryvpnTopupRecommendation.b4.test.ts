@@ -7,8 +7,8 @@ import * as types from './types'
 const here = dirname(fileURLToPath(import.meta.url))
 const intCard = readFileSync(resolve(here, '../components/IntCard.tsx'), 'utf-8')
 
-// Synthetic checksum-valid address (same one the Discord 9 tests use).
-const ADDR = 'A2PJNPBJYJGL2HJE2W42C5PX5AZMCQPMQN2WB7ZQCLQO5NCF4BTC5UPSSU'
+// Synthetic checksum-valid address (the Rust fryDVPN test support's decoy), not a real wallet.
+const ADDR = 'YTC4NR6IZHFMXTGNZ3H5BUOS2PKNLVWX3DM5VW643XPN7YHB4LRUS2CHMA'
 const FORBIDDEN = /activat|opt[ _-]?in\b|\bASA\b/i
 const words = (t: string) => t.split(/\s+/).filter(Boolean).length
 
