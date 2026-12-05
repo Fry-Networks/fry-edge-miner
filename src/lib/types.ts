@@ -290,6 +290,54 @@ export function fryvpnRecommendedTopupUri(address: string, microAlgos: number): 
   return `algorand://${clean}?amount=${microAlgos}`
 }
 
+/** One Fry dVPN heartbeat costs the Algorand minimum fee (1000 µALGO). */
+const FRYVPN_HEARTBEAT_FEE_MICRO_ALGOS = 1_000
+/** frynode's default cadence is one heartbeat per 300 s = 288 a day (0.288 ALGO/day). */
+const FRYVPN_HEARTBEATS_PER_DAY = 288
+
+function fryvpnIsHeartbeatNotice(health: HealthStatus, error?: string | null): boolean {
+  const reason = fryvpnFundingText(health, error)
+  return !!reason && reason.includes('next heartbeat') && fryvpnFundingAddress(health, error) !== null
+}
+
+function algosToMicro(amountStr: string): number {
+  const [whole, frac = ''] = amountStr.split('.')
+  return Number(whole) * 1_000_000 + Number((frac + '000000').slice(0, 6))
+}
+
+/**
+ * Closeout T4-B4: the amount to prefill in the QR for a running node's heartbeat
+ * notice. The notice itself quotes only the shortfall (often 0.001 ALGO or less),
+ * which funds exactly ONE heartbeat — so it comes back within minutes — and is
+ * below what many wallets and exchanges will send. Default to the first
+ * recommended preset, but never below the notice's own figure (an unfunded wallet
+ * is asked for more than the preset). Registration notices keep their exact
+ * amount: null means "use the notice's own amount".
+ */
+export function fryvpnDefaultTopupMicroAlgos(health: HealthStatus, error?: string | null): number | null {
+  if (!fryvpnIsHeartbeatNotice(health, error)) return null
+  const noticeStr = fryvpnFundingAmountAlgos(health, error)
+  const noticeMicro = noticeStr ? algosToMicro(noticeStr) : 0
+  const noticeOk = Number.isFinite(noticeMicro) ? noticeMicro : 0
+  return Math.max(RECOMMENDED_TOPUP_PRESETS[0].microAlgos, noticeOk)
+}
+
+/**
+ * Closeout T4-B4: tells the owner, next to a heartbeat notice, what the minimum
+ * actually buys and what to send instead. Null for anything that is not a
+ * running-node heartbeat notice.
+ */
+export function fryvpnHeartbeatRecommendation(health: HealthStatus, error?: string | null): string | null {
+  const micro = fryvpnDefaultTopupMicroAlgos(health, error)
+  const noticeStr = fryvpnFundingAmountAlgos(health, error)
+  if (micro === null || !noticeStr) return null
+  const days = micro / (FRYVPN_HEARTBEATS_PER_DAY * FRYVPN_HEARTBEAT_FEE_MICRO_ALGOS)
+  return (
+    `The ${noticeStr} ALGO above only funds one heartbeat (one every ~5 min), so this notice comes back ` +
+    `within minutes. Recommended: send ${(micro / 1_000_000).toFixed(3)} ALGO (~${days.toFixed(1)} days).`
+  )
+}
+
 export function fryvpnDustAndAddressHint(health: HealthStatus, error?: string | null): string | null {
   if (!fryvpnFundingAddress(health, error)) return null
   return (

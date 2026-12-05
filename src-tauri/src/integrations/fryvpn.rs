@@ -474,6 +474,13 @@ pub(crate) const REGISTRY_BOX_MBR_MICROALGOS: u64 = 200_000;
 /// Algorand's network minimum fee.
 pub(crate) const ALGORAND_MIN_FEE_MICROALGOS: u64 = 1_000;
 
+/// Algorand's base account minimum balance: every account locks at least
+/// 0.1 ALGO, and a payment cannot leave an account below it. Live algod
+/// reports this (amount 0, min-balance 100000) even for an address that has
+/// never existed. Closeout T4-B4: the floor for an algod response that omits
+/// the optional `min-balance` field.
+pub(crate) const ALGORAND_ACCOUNT_MIN_BALANCE_MICROALGOS: u64 = 100_000;
+
 /// The register group is exactly two transactions — the box MBR payment and
 /// the `register_node` app call — and neither overrides `FlatFee`, so both pay
 /// the network minimum.
@@ -925,10 +932,18 @@ pub(crate) fn rule_park_heartbeat_suffix(
 /// PURE: pull `amount` and `min-balance` out of an algod account response.
 /// `None` on anything unparseable — an HTML error page must NEVER read as a
 /// zero balance, or the pre-check would block a perfectly funded wallet.
+///
+/// A response without `min-balance` reads as the protocol floor, never as 0
+/// (closeout T4-B4): 0 made an unfunded wallet's heartbeat notice ask for the
+/// bare 0.001 ALGO fee, which the chain refuses to leave in an account below
+/// its minimum balance.
 pub(crate) fn parse_account_balance(body: &str) -> Option<(u64, u64)> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
     let amount = v.get("amount")?.as_u64()?;
-    let min_balance = v.get("min-balance").and_then(|m| m.as_u64()).unwrap_or(0);
+    let min_balance = v
+        .get("min-balance")
+        .and_then(|m| m.as_u64())
+        .unwrap_or(ALGORAND_ACCOUNT_MIN_BALANCE_MICROALGOS);
     Some((amount, min_balance))
 }
 
@@ -2723,3 +2738,8 @@ mod p0_funding_copy_tests;
 #[cfg(test)]
 #[path = "fryvpn_algod_fallback_discord7_tests.rs"]
 mod fryvpn_algod_fallback_discord7_tests;
+
+/// Closeout T4-B4: a missing `min-balance` reads as the protocol floor.
+#[cfg(test)]
+#[path = "fryvpn_b4_mbr_floor_tests.rs"]
+mod fryvpn_b4_mbr_floor_tests;
