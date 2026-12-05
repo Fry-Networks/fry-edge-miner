@@ -18,7 +18,7 @@ import {
   fryvpnFundingGuidance,
   fryvpnDustAndAddressHint,
   fryvpnDefaultTopupMicroAlgos,
-  fryvpnHeartbeatRecommendation,
+  fryvpnTopupRecommendation,
   fryvpnRecommendedTopupUri,
   RECOMMENDED_TOPUP_PRESETS,
 } from '../lib/types'
@@ -69,9 +69,9 @@ export default function IntCard({ intg, onToggle, dockerNote, onForceReinstall, 
   const fryvpnUri = id === 'fryvpn' ? fryvpnAlgorandUri(health, lastError) : null
   const fryvpnGuidance = id === 'fryvpn' ? fryvpnFundingGuidance(health, lastError) : null
   const fryvpnDustHint = id === 'fryvpn' ? fryvpnDustAndAddressHint(health, lastError) : null
-  const fryvpnRecommendation = id === 'fryvpn' ? fryvpnHeartbeatRecommendation(health, lastError) : null
+  const fryvpnRecommendation = id === 'fryvpn' ? fryvpnTopupRecommendation(health, lastError) : null
   const fryvpnDefaultTopupMicro = id === 'fryvpn' ? fryvpnDefaultTopupMicroAlgos(health, lastError) : null
-  // undefined = the owner has not chosen: a heartbeat notice prefills the recommended
+  // undefined = the owner has not chosen: a funding notice prefills the recommended
   // top-up (T4-B4); null = the owner chose "Minimum" (the notice's own amount).
   const [fryvpnTopupChoice, setFryvpnTopupMicro] = useState<number | null | undefined>(undefined)
   const fryvpnTopupMicro = fryvpnTopupChoice === undefined ? fryvpnDefaultTopupMicro : fryvpnTopupChoice

@@ -25,9 +25,9 @@ const REG_NOTICE =
 type Fn<A extends unknown[], R> = (...a: A) => R
 const t = types as Record<string, unknown>
 
-describe('Closeout T4-B4: a heartbeat top-up of only the shortfall funds ONE heartbeat', () => {
+describe('Closeout T4-B4: a top-up of only the quoted shortfall funds ONE heartbeat (or one hour after registration)', () => {
   it('quotes the real cost: the minimum buys one heartbeat (~5 min), and says how long the recommended amount lasts', () => {
-    const rec = t.fryvpnHeartbeatRecommendation as Fn<[types.HealthStatus, string | null], string | null>
+    const rec = t.fryvpnTopupRecommendation as Fn<[types.HealthStatus, string | null], string | null>
     expect(typeof rec).toBe('function')
     const text = rec('Healthy', hb('0.001000')) ?? ''
     expect(text).toContain('0.500 ALGO')
@@ -40,12 +40,23 @@ describe('Closeout T4-B4: a heartbeat top-up of only the shortfall funds ONE hea
     expect(text).toContain('0.001000 ALGO')
   })
 
-  it('is silent for registration notices, non-funding errors and a missing notice', () => {
-    const rec = t.fryvpnHeartbeatRecommendation as Fn<[types.HealthStatus, string | null], string | null>
+  it('explains a registration notice too: the card amount leaves only about an hour of heartbeats', () => {
+    const rec = t.fryvpnTopupRecommendation as Fn<[types.HealthStatus, string | null], string | null>
+    const text = rec({ Unhealthy: REG_NOTICE }, null) ?? ''
+    expect(text).toContain('0.312 ALGO')
+    expect(text).toContain('0.600 ALGO')
+    expect(text).toMatch(/registration/)
+    expect(text).toMatch(/about an hour/)
+    expect(words(text)).toBeLessThanOrEqual(60)
+    expect(text).not.toMatch(FORBIDDEN)
+  })
+
+  it('is silent for non-funding errors and a missing notice', () => {
+    const rec = t.fryvpnTopupRecommendation as Fn<[types.HealthStatus, string | null], string | null>
     expect(typeof rec).toBe('function')
-    expect(rec({ Unhealthy: REG_NOTICE }, null)).toBeNull()
     expect(rec('Healthy', 'Failed to spawn frynode')).toBeNull()
     expect(rec('Healthy', null)).toBeNull()
+    expect(rec({ Unhealthy: 'frynode process is not running' }, hb('0.001000'))).toBeNull()
   })
 
   it('defaults the QR amount of a heartbeat notice to a reasonable top-up, never below the notice itself', () => {
@@ -57,18 +68,23 @@ describe('Closeout T4-B4: a heartbeat top-up of only the shortfall funds ONE hea
     expect(def('Healthy', hb('0.601000'))).toBe(601_000)
   })
 
-  it('leaves registration notices on their exact amount (locked default URI)', () => {
+  it('defaults a registration notice to its own amount plus one day of heartbeats (0.312 -> 0.600)', () => {
     const def = t.fryvpnDefaultTopupMicroAlgos as Fn<[types.HealthStatus, string | null], number | null>
     expect(typeof def).toBe('function')
-    expect(def({ Unhealthy: REG_NOTICE }, null)).toBeNull()
+    expect(def({ Unhealthy: REG_NOTICE }, null)).toBe(600_000)
+    // A partly funded wallet is quoted only what it is short of: the runway is added to that.
+    const partial = REG_NOTICE.replace('send 0.312 ALGO', 'send 0.112 ALGO')
+    expect(def({ Unhealthy: partial }, null)).toBe(400_000)
+  })
+
+  it('keeps the pure fryvpnAlgorandUri defaults locked to the backend notice figure', () => {
     expect(types.fryvpnAlgorandUri({ Unhealthy: REG_NOTICE })).toBe(`algorand://${ADDR}?amount=312000`)
-    // and the pure URI of a heartbeat notice stays the notice's own figure (locked contract)
     expect(types.fryvpnAlgorandUri('Healthy', hb('0.001000'))).toBe(`algorand://${ADDR}?amount=1000`)
   })
 
   it('is wired into IntCard: default amount drives the QR, and the recommendation line renders', () => {
     expect(intCard).toContain('fryvpnDefaultTopupMicroAlgos')
-    expect(intCard).toContain('fryvpnHeartbeatRecommendation')
+    expect(intCard).toContain('fryvpnTopupRecommendation')
     expect(intCard).toContain('fryvpn-recommended-')
     // The explicit Minimum button must still be able to select the notice's own amount.
     expect(intCard).toContain('fryvpn-preset-min-')
