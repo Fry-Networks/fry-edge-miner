@@ -290,6 +290,80 @@ export function fryvpnRecommendedTopupUri(address: string, microAlgos: number): 
   return `algorand://${clean}?amount=${microAlgos}`
 }
 
+/** One Fry dVPN heartbeat costs the Algorand minimum fee (1000 µALGO). */
+const FRYVPN_HEARTBEAT_FEE_MICRO_ALGOS = 1_000
+/** frynode's default cadence is one heartbeat per 300 s = 288 a day (0.288 ALGO/day). */
+const FRYVPN_HEARTBEATS_PER_DAY = 288
+/** One day of heartbeats, in µALGO: the runway the registration top-up adds. */
+const FRYVPN_ONE_DAY_RUNWAY_MICRO_ALGOS = FRYVPN_HEARTBEATS_PER_DAY * FRYVPN_HEARTBEAT_FEE_MICRO_ALGOS
+
+type FryvpnNoticeKind = 'heartbeat' | 'registration'
+
+function fryvpnNoticeKind(health: HealthStatus, error?: string | null): FryvpnNoticeKind | null {
+  const reason = fryvpnFundingText(health, error)
+  if (!reason || fryvpnFundingAddress(health, error) === null) return null
+  if (reason.includes('next heartbeat')) return 'heartbeat'
+  if (reason.includes('registration')) return 'registration'
+  return null
+}
+
+function algosToMicro(amountStr: string): number {
+  const [whole, frac = ''] = amountStr.split('.')
+  return Number(whole) * 1_000_000 + Number((frac + '000000').slice(0, 6))
+}
+
+/**
+ * Closeout T4-B4: the amount to prefill in the QR for a Fry dVPN funding notice.
+ *
+ * Both notices quote only the exact shortfall. After a heartbeat notice, sending
+ * just that funds ONE heartbeat (one per ~5 min), so the notice returns within
+ * minutes; and a sub-0.001 or 0.001 figure is below what many wallets and
+ * exchanges will send. After a registration notice, sending exactly the card
+ * amount leaves ~0.010 ALGO spendable once registered (REGISTRATION_MIN's own
+ * margin and deregistration reserve) - about ten heartbeats, under an hour - which
+ * is the "paid 0.312 ALGO, now they need ALGO again" report.
+ *
+ *  - heartbeat notice: the first recommended preset, never below the notice itself
+ *    (an unfunded wallet is asked for more than the preset);
+ *  - registration notice: the notice's own amount plus one day of heartbeats.
+ *
+ * The notice text and the pure `fryvpnAlgorandUri` default stay exactly as the
+ * backend wrote them; this is only what the card pre-selects. null = no funding
+ * notice, nothing to default.
+ */
+export function fryvpnDefaultTopupMicroAlgos(health: HealthStatus, error?: string | null): number | null {
+  const kind = fryvpnNoticeKind(health, error)
+  if (kind === null) return null
+  const noticeStr = fryvpnFundingAmountAlgos(health, error)
+  const parsed = noticeStr ? algosToMicro(noticeStr) : 0
+  const noticeMicro = Number.isFinite(parsed) ? parsed : 0
+  if (kind === 'heartbeat') return Math.max(RECOMMENDED_TOPUP_PRESETS[0].microAlgos, noticeMicro)
+  return noticeMicro > 0 ? noticeMicro + FRYVPN_ONE_DAY_RUNWAY_MICRO_ALGOS : null
+}
+
+/**
+ * Closeout T4-B4: tells the owner, next to a funding notice, what the quoted
+ * minimum actually buys and what to send instead. Null when there is no notice.
+ */
+export function fryvpnTopupRecommendation(health: HealthStatus, error?: string | null): string | null {
+  const kind = fryvpnNoticeKind(health, error)
+  const micro = fryvpnDefaultTopupMicroAlgos(health, error)
+  const noticeStr = fryvpnFundingAmountAlgos(health, error)
+  if (kind === null || micro === null || !noticeStr) return null
+  const send = (micro / 1_000_000).toFixed(3)
+  if (kind === 'heartbeat') {
+    const days = micro / FRYVPN_ONE_DAY_RUNWAY_MICRO_ALGOS
+    return (
+      `The ${noticeStr} ALGO above only funds one heartbeat (one every ~5 min), so this notice comes back ` +
+      `within minutes. Recommended: send ${send} ALGO (~${days.toFixed(1)} days).`
+    )
+  }
+  return (
+    `The ${noticeStr} ALGO above covers registration plus only about an hour of heartbeats ` +
+    `(one every ~5 min), so a new notice follows. Recommended: send ${send} ALGO (adds ~1 day).`
+  )
+}
+
 export function fryvpnDustAndAddressHint(health: HealthStatus, error?: string | null): string | null {
   if (!fryvpnFundingAddress(health, error)) return null
   return (
