@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, it, expect } from 'vitest'
-import { formatRewardTokens } from './formatReward'
+import { formatReward, formatRewardTokens, type FormattableRewardToken } from './formatReward'
 import { deriveRewardDisplay, resolveRewardTokens, sanitizeNonNegative, FRY2_SIMULTANEOUS_TOKENS } from './rewardReadiness'
 import {
   CORE_INTEGRATION_NAMES,
@@ -67,10 +67,20 @@ describe('S4 — Simultaneous 3-Token FRY 2.0 Mining (fNODE, fVPN, tFRY)', () =>
     )
   })
 
-  it('formatRewardTokens returns em-dash placeholder for empty or null input', () => {
+  it('formatRewardTokens returns em-dash placeholder for empty or null input and skips null/negative entries', () => {
     expect(formatRewardTokens([])).toBe('—')
     expect(formatRewardTokens(null)).toBe('—')
     expect(formatRewardTokens(undefined)).toBe('—')
+    expect(formatRewardTokens([null as unknown as FormattableRewardToken])).toBe('—')
+    expect(
+      formatRewardTokens([
+        null as unknown as FormattableRewardToken,
+        { name: 'fNODE', asa_id: '2485202024', amount: -5 },
+        { name: 'fVPN', asa_id: '2485198745', amount: 10 },
+      ]),
+    ).toBe('0 fNODE + 10 fVPN')
+    // Scientific notation guard (values >= 1e21 must not strip exponent trailing zeros)
+    expect(formatReward(1e21)).toBe('1e+21')
   })
 
   it('deriveRewardDisplay keeps backward-compatible single-token behavior when reward_tokens is absent', () => {
@@ -147,6 +157,7 @@ describe('S4 — Simultaneous 3-Token FRY 2.0 Mining (fNODE, fVPN, tFRY)', () =>
     expect(sanitizeNonNegative(Number.POSITIVE_INFINITY)).toBe(0)
     expect(sanitizeNonNegative(Number.NEGATIVE_INFINITY)).toBe(0)
     expect(sanitizeNonNegative(-12.5)).toBe(0)
+    expect(Object.is(sanitizeNonNegative(-0), 0)).toBe(true)
     expect(sanitizeNonNegative(undefined)).toBe(0)
     expect(sanitizeNonNegative(3.25)).toBe(3.25)
 
@@ -198,7 +209,8 @@ describe('S4 — Simultaneous 3-Token FRY 2.0 Mining (fNODE, fVPN, tFRY)', () =>
     expect(dashboardSrc).toContain("rewardAsa && rewardAsa !== '—'")
     expect(dashboardSrc).toContain("{isUnregisteredKey ? '0.00' : t.estimatedDaily}")
 
-    // Step2Review.tsx: 10/10 onboarding estimate uses baseAmountNum * stakeMult (not live 0.00 estimatedSummary)
+    // Step2Review.tsx: cold-cache gated via isSummaryReady + 10/10 onboarding estimate uses baseAmountNum * stakeMult
+    expect(wizardSrc).toContain('isSummaryReady(summary)')
     expect(wizardSrc).toContain('t.baseAmountNum * stakeMult')
     expect(wizardSrc).not.toContain('display.estimatedSummary')
 

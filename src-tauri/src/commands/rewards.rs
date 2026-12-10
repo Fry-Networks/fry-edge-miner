@@ -59,11 +59,11 @@ pub struct RewardSummary {
     pub stake_data_ready: bool,
 }
 
-/// Clamp any non-finite (`NaN`, `±Inf`) or negative reward/multiplier value to
-/// `0.0` so `serde_json` never emits `null` for a non-finite `f64` and negative
-/// payouts cannot propagate through calculations.
+/// Clamp any non-finite (`NaN`, `±Inf`), negative, or `-0.0` reward/multiplier
+/// value to `+0.0` so `serde_json` never emits `null` for a non-finite `f64`
+/// and negative payouts cannot propagate through calculations.
 pub(crate) fn sanitize_non_negative(v: f64) -> f64 {
-    if v.is_finite() && v >= 0.0 {
+    if v.is_finite() && v > 0.0 {
         v
     } else {
         0.0
@@ -116,17 +116,15 @@ pub(crate) fn build_reward_config_from_version(
         .unwrap_or_default();
 
     if !valid_tokens.is_empty() {
-        let primary = &valid_tokens[0];
-        let first_positive_token_amount = valid_tokens
+        let primary = valid_tokens
             .iter()
-            .map(|t| t.amount)
-            .find(|a| a.is_finite() && *a > 0.0)
-            .unwrap_or(0.0);
+            .find(|t| t.amount > 0.0)
+            .unwrap_or(&valid_tokens[0]);
         let reward_amount = info
             .reward_amount
             .filter(|a| a.is_finite() && *a > 0.0)
             .or_else(|| info.base_reward.filter(|a| a.is_finite() && *a > 0.0))
-            .unwrap_or(first_positive_token_amount);
+            .unwrap_or(primary.amount);
         let reward_token_asa_id = info
             .reward_token_asa_id
             .as_deref()
@@ -152,16 +150,17 @@ pub(crate) fn build_reward_config_from_version(
         });
     }
 
-    if let (Some(amount), Some(asa_id), Some(name)) = (
-        info.reward_amount,
-        info.reward_token_asa_id.as_deref(),
-        info.reward_token_name.as_deref(),
-    ) {
+    if let (Some(amount), Some(name)) = (info.reward_amount, info.reward_token_name.as_deref()) {
         let clean_name = name.trim();
         if clean_name.is_empty() || clean_name == DEFAULT_REWARD_TOKEN_NAME {
             return None;
         }
-        let clean_asa = asa_id.trim().to_string();
+        let clean_asa = info
+            .reward_token_asa_id
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_string();
         let clean_amount = sanitize_non_negative(amount);
         return Some(crate::api::types::RewardConfig {
             key: "FEM".to_string(),
@@ -402,6 +401,47 @@ mod readiness_tests {
         assert_eq!(out[2].estimated_daily, 0.0);
         let serialized = serde_json::to_string(&out).expect("serializes cleanly");
         assert!(!serialized.contains("null"));
+    }
+
+    #[test]
+    fn asa_f64_rejects_huge_and_negative_zero_and_normalizes_neg_zero() {
+        // -0.0 normalizes strictly to +0.0 (positive sign bit)
+        let norm = sanitize_non_negative(-0.0);
+        assert_eq!(norm, 0.0);
+        assert!(norm.is_sign_positive());
+
+        // Huge floats (1e308), > u64::MAX (18446744073709551617), and -0.0 must be rejected to ""
+        let json = r#"{
+            "reward_tokens": [
+                {"name": "A", "asa_id": 1e308, "amount": 0.0},
+                {"name": "B", "asa_id": 18446744073709551617, "amount": 5.0},
+                {"name": "C", "asa_id": -0.0, "amount": 1.0}
+            ]
+        }"#;
+        let info: VersionInfo = serde_json::from_str(json).expect("edge-case ASA parses");
+        let cfg = build_reward_config_from_version(&info).expect("RewardConfig built");
+        assert_eq!(cfg.reward_tokens[0].asa_id, "");
+        assert_eq!(cfg.reward_tokens[1].asa_id, "");
+        assert_eq!(cfg.reward_tokens[2].asa_id, "");
+        // Primary picks first positive token ("B", amount 5.0) so name & amount stay consistent
+        assert_eq!(cfg.reward_token_name, "B");
+        assert_eq!(cfg.reward_amount, 5.0);
+
+        // Legacy scalar without reward_token_asa_id still builds RewardConfig
+        let legacy_no_asa: VersionInfo =
+            serde_json::from_str(r#"{"reward_amount": 7.5, "reward_token_name": "fNODE"}"#)
+                .expect("legacy no-asa parses");
+        let legacy_cfg =
+            build_reward_config_from_version(&legacy_no_asa).expect("legacy no-asa builds");
+        assert_eq!(legacy_cfg.reward_token_name, "fNODE");
+        assert_eq!(legacy_cfg.reward_token_asa_id, "");
+        assert_eq!(legacy_cfg.reward_amount, 7.5);
+
+        // RewardConfig.stake_token_asa_id also uses deserialize_asa_id
+        let cfg_stake_asa: RewardConfig =
+            serde_json::from_str(r#"{"key":"FEM","stake_token_asa_id":3612979527}"#)
+                .expect("stake_token_asa_id int parses");
+        assert_eq!(cfg_stake_asa.stake_token_asa_id, "3612979527");
     }
 }
 

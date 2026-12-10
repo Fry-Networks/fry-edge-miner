@@ -10,11 +10,11 @@ export const FRY2_SIMULTANEOUS_TOKENS = [
 ] as const
 
 /**
- * Clamp any non-finite (`NaN`, `±Infinity`), negative, or missing number to `0`
- * so invalid or overflowed reward/multiplier values never leak into the UI.
+ * Clamp any non-finite (`NaN`, `±Infinity`), negative, `-0`, or missing number
+ * to `+0` so invalid or overflowed reward/multiplier values never leak into the UI.
  */
 export function sanitizeNonNegative(value: number | null | undefined): number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
 }
 
 /**

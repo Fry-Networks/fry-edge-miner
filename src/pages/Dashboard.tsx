@@ -531,8 +531,8 @@ export default function Dashboard({
               <div style={{ fontFamily: 'var(--fh)', fontWeight: 600, fontSize: 10, color: 'var(--t2)', letterSpacing: '.04em', textTransform: 'uppercase' }}>
                 Simultaneous tokens ({tokens.length})
               </div>
-              {tokens.map((t) => (
-                <div key={`${t.name}-${t.asaId}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8 }}>
+              {tokens.map((t, idx) => (
+                <div key={`${t.name}-${t.asaId}-${idx}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8 }}>
                   <span style={{ fontFamily: 'var(--fb)', fontSize: 11, color: 'var(--t1)' }}>
                     <strong style={{ color: 'var(--txt)' }}>{t.name}</strong>
                     {t.asaId ? <span style={{ fontFamily: 'var(--fm)', fontSize: 10, color: 'var(--t2)' }}> · ASA {t.asaId}</span> : null}
@@ -560,9 +560,9 @@ export default function Dashboard({
             ],
             ['BYOD factor', '1.0×', 'var(--t1)']
           ].map(([l, v, c]) => (
-            <div key={l as string} style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-              <span style={{ fontFamily: 'var(--fb)', fontSize: 11, color: 'var(--t2)' }}>{l as string}</span>
-              <span style={{ fontFamily: 'var(--fm)', fontSize: 11, color: c as string }}>{v as string}</span>
+            <div key={l as string} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 6 }}>
+              <span style={{ fontFamily: 'var(--fb)', fontSize: 11, color: 'var(--t2)', flexShrink: 0 }}>{l as string}</span>
+              <span style={{ fontFamily: 'var(--fm)', fontSize: 11, color: c as string, textAlign: 'right' }}>{v as string}</span>
             </div>
           ))}
           <Divider sx={{ margin: '8px 0' }} />

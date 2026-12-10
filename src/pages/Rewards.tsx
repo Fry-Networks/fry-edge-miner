@@ -5,7 +5,7 @@ import Tag from '../components/primitives/Tag'
 import { formatRewardTokens, formatRewardWithToken } from '../lib/formatReward'
 import { GATES } from '../lib/integrationMeta'
 import { useRewards, type HourlyGates } from '../hooks/useRewards'
-import { deriveRewardDisplay, stakeSubtitle } from '../lib/rewardReadiness'
+import { deriveRewardDisplay, sanitizeNonNegative, stakeSubtitle } from '../lib/rewardReadiness'
 
 export default function Rewards() {
   const { rewards } = useRewards()
@@ -23,14 +23,14 @@ export default function Rewards() {
     estimatedSummary,
     baseSummary
   } = deriveRewardDisplay(summary)
-  const totalEarned = rows.reduce((sum, r) => sum + r.reward, 0).toFixed(2)
+  const totalEarned = rows.reduce((sum, r) => sum + sanitizeNonNegative(r.reward), 0).toFixed(2)
   const multiTokenTotals = isMultiToken
     ? tokens.map((t) => ({
         name: t.name,
         asa_id: t.asaId,
         amount: rows.reduce((sum, r) => {
           const match = r.rewardTokens?.find((rt) => rt.name === t.name && rt.asa_id === t.asaId)
-          return sum + (match && Number.isFinite(match.amount) && match.amount >= 0 ? match.amount : 0)
+          return sum + sanitizeNonNegative(match?.amount)
         }, 0)
       }))
     : []
@@ -40,7 +40,10 @@ export default function Rewards() {
   // multiplier were already applied). sub2 reconciles it with the actual
   // "Now:" estimate (the same figure Dashboard's Daily Estimate shows), so
   // the two pages' daily figures have an on-screen relationship.
-  const integrationPct = summary?.integration_multiplier !== undefined ? Math.round(summary.integration_multiplier * 100) : null
+  const integrationPct =
+    summary?.integration_multiplier !== undefined
+      ? Math.round(sanitizeNonNegative(summary.integration_multiplier) * 100)
+      : null
 
   return (
     <div
@@ -97,9 +100,9 @@ export default function Rewards() {
             <Tag v="info">{tokens.length} tokens active</Tag>
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: 10 }}>
-            {tokens.map((t) => (
+            {tokens.map((t, idx) => (
               <div
-                key={`${t.name}-${t.asaId}`}
+                key={`${t.name}-${t.asaId}-${idx}`}
                 style={{
                   background: 'var(--s0)',
                   border: '1px solid var(--b0)',
@@ -160,9 +163,10 @@ export default function Rewards() {
               const hasPositiveMultiTokens = Boolean(
                 r.rewardTokens &&
                   r.rewardTokens.length > 1 &&
-                  r.rewardTokens.some((t) => Number.isFinite(t.amount) && t.amount > 0)
+                  r.rewardTokens.some((t) => sanitizeNonNegative(t.amount) > 0)
               )
-              const hasReward = hasPositiveMultiTokens || r.reward > 0
+              const cleanReward = sanitizeNonNegative(r.reward)
+              const hasReward = hasPositiveMultiTokens || cleanReward > 0
               return (
                 <tr
                   key={r.date}
@@ -185,7 +189,7 @@ export default function Rewards() {
                   >
                     {hasPositiveMultiTokens
                       ? formatRewardTokens(r.rewardTokens)
-                      : r.reward > 0
+                      : cleanReward > 0
                         ? formatRewardWithToken(r.reward, rewardToken)
                         : '—'}
                   </td>

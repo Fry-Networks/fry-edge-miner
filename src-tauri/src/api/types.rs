@@ -24,8 +24,13 @@ fn parse_asa_id_repr(repr: Option<AsaIdRepr>) -> Option<String> {
         }
         Some(AsaIdRepr::U64(n)) => Some(n.to_string()),
         Some(AsaIdRepr::I64(n)) if n >= 0 => Some(n.to_string()),
-        Some(AsaIdRepr::F64(f)) if f.is_finite() && f >= 0.0 && f.fract() == 0.0 => {
-            Some(format!("{:.0}", f))
+        Some(AsaIdRepr::F64(f))
+            if f.is_finite()
+                && !f.is_sign_negative()
+                && f <= ((1u64 << 53) - 1) as f64
+                && f.fract() == 0.0 =>
+        {
+            Some((f as u64).to_string())
         }
         _ => None,
     }
@@ -290,7 +295,7 @@ pub struct RewardConfig {
     pub reward_token_name: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub reward_tokens: Vec<RewardToken>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_asa_id")]
     pub stake_token_asa_id: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub stake_token_name: String,

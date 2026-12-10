@@ -3,7 +3,7 @@ import Btn from '../components/primitives/Btn'
 import Lbl from '../components/primitives/Lbl'
 import { INTEGRATION_META } from '../lib/integrationMeta'
 import { INTEGRATIONS_DISCLOSURE } from '../lib/integrationsDisclosure'
-import { deriveRewardDisplay, sanitizeNonNegative } from '../lib/rewardReadiness'
+import { deriveRewardDisplay, isSummaryReady, sanitizeNonNegative } from '../lib/rewardReadiness'
 import { useRewards } from '../hooks/useRewards'
 
 interface Step2Props {
@@ -14,14 +14,15 @@ interface Step2Props {
 export default function Step2Review({ onNext, onBack }: Step2Props) {
   const { rewards } = useRewards()
   const summary = rewards.summary
+  const ready = isSummaryReady(summary)
   const display = deriveRewardDisplay(summary)
-  const baseReward = summary ? sanitizeNonNegative(summary.base_reward) : 0
-  const stakeMult = summary ? sanitizeNonNegative(summary.stake_multiplier) : 0.5
-  const est = display.isMultiToken
-    ? display.tokens.map((t) => `${sanitizeNonNegative(t.baseAmountNum * stakeMult).toFixed(2)} ${t.name}`).join(' + ')
-    : summary
-      ? `${sanitizeNonNegative(baseReward * stakeMult).toFixed(2)} ${summary.reward_token_name}`
-      : '—'
+  const stakeMult = ready && summary ? sanitizeNonNegative(summary.stake_multiplier) : 0
+  const est =
+    !ready || !summary
+      ? '—'
+      : display.isMultiToken
+        ? display.tokens.map((t) => `${sanitizeNonNegative(t.baseAmountNum * stakeMult).toFixed(2)} ${t.name}`).join(' + ')
+        : `${sanitizeNonNegative(Number(display.baseReward) * stakeMult).toFixed(2)} ${display.rewardToken}`
   const total = INTEGRATION_META.length
   return (
     <div
