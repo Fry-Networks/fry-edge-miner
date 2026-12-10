@@ -1,6 +1,75 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+// --- Reward Token (FRY 2.0 simultaneous multi-token mining) ---
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AsaIdRepr {
+    Str(String),
+    U64(u64),
+    I64(i64),
+    F64(f64),
+}
+
+fn parse_asa_id_repr(repr: Option<AsaIdRepr>) -> Option<String> {
+    match repr {
+        Some(AsaIdRepr::Str(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(AsaIdRepr::U64(n)) => Some(n.to_string()),
+        Some(AsaIdRepr::I64(n)) if n >= 0 => Some(n.to_string()),
+        Some(AsaIdRepr::F64(f))
+            if f.is_finite()
+                && !f.is_sign_negative()
+                && f <= ((1u64 << 53) - 1) as f64
+                && f.fract() == 0.0 =>
+        {
+            Some((f as u64).to_string())
+        }
+        _ => None,
+    }
+}
+
+fn deserialize_asa_id<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(parse_asa_id_repr(Option::<AsaIdRepr>::deserialize(deserializer)?).unwrap_or_default())
+}
+
+fn deserialize_opt_asa_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(parse_asa_id_repr(Option::<AsaIdRepr>::deserialize(
+        deserializer,
+    )?))
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RewardToken {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_asa_id")]
+    pub asa_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub amount: f64,
+}
+
 // --- Version ---
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -14,10 +83,13 @@ pub struct VersionInfo {
     // Reward config from PoC.versions (single source of truth)
     #[serde(default)]
     pub reward_amount: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_asa_id")]
     pub reward_token_asa_id: Option<String>,
     #[serde(default)]
     pub reward_token_name: Option<String>,
+    /// Optional multi-token reward list for FRY 2.0 simultaneous mining (fNODE, fVPN, tFRY).
+    #[serde(default)]
+    pub reward_tokens: Option<Vec<RewardToken>>,
     #[serde(default)]
     pub stake_tiers: Option<HashMap<String, StakeTier>>,
 }
@@ -215,15 +287,17 @@ pub struct MinerProfile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RewardConfig {
     pub key: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub reward_amount: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_asa_id")]
     pub reward_token_asa_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub reward_token_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub reward_tokens: Vec<RewardToken>,
+    #[serde(default, deserialize_with = "deserialize_asa_id")]
     pub stake_token_asa_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub stake_token_name: String,
 }
 

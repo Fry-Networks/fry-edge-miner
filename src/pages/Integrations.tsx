@@ -1,4 +1,4 @@
-import { AlertTriangle, Cpu, HardDrive, Loader2, Radio, type LucideIcon } from 'lucide-react'
+import { AlertTriangle, Cpu, HardDrive, Info, Loader2, Radio, type LucideIcon } from 'lucide-react'
 import CategorySection from '../components/CategorySection'
 import IntCard from '../components/IntCard'
 import PawnsConsentDialog from '../components/PawnsConsentDialog'
@@ -20,6 +20,7 @@ import {
   isActive
 } from '../lib/rewardModel'
 import { CONSOLIDATION_BANNER_COPY } from '../lib/legacyConsolidation'
+import { INTEGRATIONS_DISCLOSURE } from '../lib/integrationsDisclosure'
 import type { DockerProgress, SystemStatus } from '../lib/types'
 
 const CATEGORY_ICONS: Record<IntegrationCategory, LucideIcon> = {
@@ -132,6 +133,29 @@ export default function Integrations({
         }}
       >
         {CONSOLIDATION_BANNER_COPY}
+      </div>
+      <div
+        data-testid="integrations-optional-disclosure"
+        style={{
+          background: 'var(--s2)',
+          border: '1px solid var(--b1)',
+          borderLeft: '3px solid var(--blu)',
+          borderRadius: 'var(--rad)',
+          padding: '11px 14px',
+          display: 'flex',
+          alignItems: 'flex-start',
+          gap: 10
+        }}
+      >
+        <Info size={14} color="var(--blu)" style={{ flexShrink: 0, marginTop: 2 }} />
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <div style={{ fontFamily: 'var(--fh)', fontWeight: 700, fontSize: 12, color: 'var(--txt)' }}>
+            {INTEGRATIONS_DISCLOSURE.title}
+          </div>
+          <div style={{ fontFamily: 'var(--fb)', fontSize: 12, color: 'var(--t1)', lineHeight: 1.5 }}>
+            {INTEGRATIONS_DISCLOSURE.body}
+          </div>
+        </div>
       </div>
       {dockerProgress && (
         <div

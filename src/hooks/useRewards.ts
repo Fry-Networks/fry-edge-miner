@@ -6,16 +6,22 @@ import type {
   RewardRow,
   PocSlotUi
 } from '../lib/types'
-import { isSummaryReady } from '../lib/rewardReadiness'
+import { isSummaryReady, resolveRewardTokens } from '../lib/rewardReadiness'
 
 export { isSummaryReady }
 
 function toRewardRows(summary: RewardSummary | null): RewardRow[] {
   if (!summary) return []
+  const resolved = resolveRewardTokens(summary)
+  const rewardTokens =
+    resolved.length > 0
+      ? resolved.map((t) => ({ name: t.name, asa_id: t.asaId, amount: t.estimatedDailyNum }))
+      : undefined
   return [
     {
       date: 'Latest',
       reward: summary.estimated_daily,
+      rewardTokens,
       slots: Math.round(summary.proportion * 144),
       factor: summary.proportion,
       status: 'paid'
