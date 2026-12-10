@@ -200,7 +200,7 @@ export default function Dashboard({
     tokens,
     isMultiToken,
     estimatedSummary,
-    tokenNamesSummary
+    baseSummary
   } = deriveRewardDisplay(summary)
   return (
     <div
@@ -293,8 +293,10 @@ export default function Dashboard({
             isUnregisteredKey
               ? 'UNREGISTERED KEY — NOT EARNING'
               : isMultiToken
-                ? tokenNamesSummary
-                : `${rewardToken} (ASA ${rewardAsa})`
+                ? `${rewardToken} primary · ${tokens.length} simultaneous tokens`
+                : rewardAsa && rewardAsa !== '—'
+                  ? `${rewardToken} (ASA ${rewardAsa})`
+                  : rewardToken
           }
           sub2={!isUnregisteredKey && isMultiToken ? estimatedSummary : undefined}
           accent={isUnregisteredKey ? 'var(--red)' : 'var(--amb)'}
@@ -535,15 +537,15 @@ export default function Dashboard({
                     <strong style={{ color: 'var(--txt)' }}>{t.name}</strong>
                     {t.asaId ? <span style={{ fontFamily: 'var(--fm)', fontSize: 10, color: 'var(--t2)' }}> · ASA {t.asaId}</span> : null}
                   </span>
-                  <span style={{ fontFamily: 'var(--fm)', fontSize: 11, color: 'var(--teal)', whiteSpace: 'nowrap' }}>
-                    {t.estimatedDaily} {t.name}/day
+                  <span style={{ fontFamily: 'var(--fm)', fontSize: 11, color: isUnregisteredKey ? 'var(--red)' : 'var(--teal)', whiteSpace: 'nowrap' }}>
+                    {isUnregisteredKey ? '0.00' : t.estimatedDaily} {t.name}/day
                   </span>
                 </div>
               ))}
             </div>
           )}
           {[
-            ['Base reward', baseReward === '—' ? '—' : isMultiToken ? tokens.map((t) => `${t.baseAmount} ${t.name}`).join(' + ') : `${baseReward} ${rewardToken}`, 'var(--txt)'],
+            ['Base reward', baseReward === '—' ? '—' : isMultiToken ? baseSummary : `${baseReward} ${rewardToken}`, 'var(--txt)'],
             ['Staking mult', stakeMultiplierLabel, 'var(--teal)'],
             ['Required proportion', `${requiredPct}%`, 'var(--txt)'],
             [

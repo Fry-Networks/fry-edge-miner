@@ -17,7 +17,7 @@ export const INTEGRATIONS_DISCLOSURE_BODY =
   "Olostep and Fry dVPN are Fry's core integrations, and optional third-party integrations can be left off at any time."
 
 export const INTEGRATIONS_DISCLOSURE_SHORT =
-  "Olostep and Fry dVPN are Fry's core integrations. Other third-party integrations are optional conveniences you can leave off at any time — in some cases, you can earn more by directly running their own native software."
+  "Olostep and Fry dVPN are Fry's core integrations. Other third-party integrations are optional conveniences to earn from one place and can be left off at any time — in some cases, you can earn more by directly running their own native software."
 
 export interface IntegrationsDisclosureContent {
   readonly title: string

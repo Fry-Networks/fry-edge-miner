@@ -1260,7 +1260,11 @@ fn main() {
                         // NOTE: ZEUS00 hardwareapi /versions must handle "linux" platform — verify when Linux E2E phase starts
                         match api::versions::check_version(&poc_client, "FEM", std::env::consts::OS).await {
                             Ok(info) => {
-                                if let Some(br) = info.base_reward {
+                                let clean_info_base = info
+                                    .base_reward
+                                    .map(crate::commands::rewards::sanitize_non_negative)
+                                    .filter(|v| *v > 0.0);
+                                if let Some(br) = clean_info_base {
                                     poc_base_reward.store(br.to_bits(), Ordering::Relaxed);
                                 }
                                 // Build RewardConfig from version response (supports both
@@ -1268,11 +1272,12 @@ fn main() {
                                 if let Some(reward_cfg) =
                                     crate::commands::rewards::build_reward_config_from_version(&info)
                                 {
-                                    if info.base_reward.is_none() && reward_cfg.reward_amount > 0.0 {
-                                        poc_base_reward.store(
-                                            reward_cfg.reward_amount.to_bits(),
-                                            Ordering::Relaxed,
-                                        );
+                                    let clean_cfg_base = crate::commands::rewards::sanitize_non_negative(
+                                        reward_cfg.reward_amount,
+                                    );
+                                    if clean_info_base.is_none() && clean_cfg_base > 0.0 {
+                                        poc_base_reward
+                                            .store(clean_cfg_base.to_bits(), Ordering::Relaxed);
                                     }
                                     if let Ok(mut cache) = poc_reward_config.write() {
                                         *cache = Some(reward_cfg);

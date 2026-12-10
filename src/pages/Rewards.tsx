@@ -21,9 +21,20 @@ export default function Rewards() {
     tokens,
     isMultiToken,
     estimatedSummary,
-    tokenNamesSummary
+    baseSummary
   } = deriveRewardDisplay(summary)
   const totalEarned = rows.reduce((sum, r) => sum + r.reward, 0).toFixed(2)
+  const multiTokenTotals = isMultiToken
+    ? tokens.map((t) => ({
+        name: t.name,
+        asa_id: t.asaId,
+        amount: rows.reduce((sum, r) => {
+          const match = r.rewardTokens?.find((rt) => rt.name === t.name && rt.asa_id === t.asaId)
+          return sum + (match && Number.isFinite(match.amount) && match.amount >= 0 ? match.amount : 0)
+        }, 0)
+      }))
+    : []
+  const multiTokenTotalsSummary = isMultiToken ? formatRewardTokens(multiTokenTotals) : undefined
   // B22 D3: "Full Day Est." is base_reward — no multipliers — so its caption
   // must say that, not "at full proportion" (which reads as if the stake
   // multiplier were already applied). sub2 reconciles it with the actual
@@ -44,12 +55,25 @@ export default function Rewards() {
       }}
     >
       <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-        <StatCard Icon={Coins} label="Total Earned" value={totalEarned} sub={`${isMultiToken ? tokenNamesSummary : rewardToken} lifetime`} accent="var(--teal)" />
+        <StatCard
+          Icon={Coins}
+          label="Total Earned"
+          value={totalEarned}
+          sub={isMultiToken ? `${rewardToken} primary (${tokens.length} tokens)` : `${rewardToken} lifetime`}
+          sub2={isMultiToken && multiTokenTotalsSummary !== '—' ? multiTokenTotalsSummary : undefined}
+          accent="var(--teal)"
+        />
         <StatCard
           Icon={TrendingUp}
           label="Full Day Est."
           value={fullDayEst}
-          sub={fullDayEst === '—' ? '—' : `${isMultiToken ? tokenNamesSummary : rewardToken} base, before the ${stakeMultiplierLabel} stake multiplier`}
+          sub={
+            fullDayEst === '—'
+              ? '—'
+              : isMultiToken
+                ? `${baseSummary} base, before the ${stakeMultiplierLabel} stake multiplier`
+                : `${rewardToken} base, before the ${stakeMultiplierLabel} stake multiplier`
+          }
           sub2={estimated === '—' ? undefined : `Now: ${isMultiToken ? estimatedSummary : `${estimated} ${rewardToken}`}/day${integrationPct === null ? '' : ` at ${integrationPct}% of full`}`}
           accent="var(--amb)"
         />
@@ -132,57 +156,65 @@ export default function Rewards() {
             </tr>
           </thead>
           <tbody>
-            {rows.map((r, i) => (
-              <tr
-                key={r.date}
-                className="rr"
-                style={{
-                  borderBottom: '1px solid var(--b0)',
-                  background: i % 2 ? 'var(--s0)' : 'transparent',
-                  transition: 'background .12s'
-                }}
-              >
-                <td style={{ padding: '10px 14px', fontFamily: 'var(--fb)', color: 'var(--txt)' }}>{r.date}</td>
-                <td
+            {rows.map((r, i) => {
+              const hasPositiveMultiTokens = Boolean(
+                r.rewardTokens &&
+                  r.rewardTokens.length > 1 &&
+                  r.rewardTokens.some((t) => Number.isFinite(t.amount) && t.amount > 0)
+              )
+              const hasReward = hasPositiveMultiTokens || r.reward > 0
+              return (
+                <tr
+                  key={r.date}
+                  className="rr"
                   style={{
-                    padding: '10px 14px',
-                    fontFamily: 'var(--fm)',
-                    fontSize: 13,
-                    color: r.reward > 0 ? 'var(--teal)' : 'var(--t2)',
-                    fontWeight: r.reward > 0 ? 500 : 400
+                    borderBottom: '1px solid var(--b0)',
+                    background: i % 2 ? 'var(--s0)' : 'transparent',
+                    transition: 'background .12s'
                   }}
                 >
-                  {r.reward > 0
-                    ? r.rewardTokens && r.rewardTokens.length > 1
+                  <td style={{ padding: '10px 14px', fontFamily: 'var(--fb)', color: 'var(--txt)' }}>{r.date}</td>
+                  <td
+                    style={{
+                      padding: '10px 14px',
+                      fontFamily: 'var(--fm)',
+                      fontSize: 13,
+                      color: hasReward ? 'var(--teal)' : 'var(--t2)',
+                      fontWeight: hasReward ? 500 : 400
+                    }}
+                  >
+                    {hasPositiveMultiTokens
                       ? formatRewardTokens(r.rewardTokens)
-                      : formatRewardWithToken(r.reward, rewardToken)
-                    : '—'}
-                </td>
-                <td
-                  style={{
-                    padding: '10px 14px',
-                    fontFamily: 'var(--fm)',
-                    fontSize: 13,
-                    color: 'var(--t1)'
-                  }}
-                >
-                  {r.slots}/144
-                </td>
-                <td
-                  style={{
-                    padding: '10px 14px',
-                    fontFamily: 'var(--fm)',
-                    fontSize: 13,
-                    color: 'var(--t2)'
-                  }}
-                >
-                  {r.factor.toFixed(3)}
-                </td>
-                <td style={{ padding: '10px 14px' }}>
-                  {r.status === 'paid' ? <Tag v="paid">Paid</Tag> : <Tag v="def">No data</Tag>}
-                </td>
-              </tr>
-            ))}
+                      : r.reward > 0
+                        ? formatRewardWithToken(r.reward, rewardToken)
+                        : '—'}
+                  </td>
+                  <td
+                    style={{
+                      padding: '10px 14px',
+                      fontFamily: 'var(--fm)',
+                      fontSize: 13,
+                      color: 'var(--t1)'
+                    }}
+                  >
+                    {r.slots}/144
+                  </td>
+                  <td
+                    style={{
+                      padding: '10px 14px',
+                      fontFamily: 'var(--fm)',
+                      fontSize: 13,
+                      color: 'var(--t2)'
+                    }}
+                  >
+                    {r.factor.toFixed(3)}
+                  </td>
+                  <td style={{ padding: '10px 14px' }}>
+                    {r.status === 'paid' ? <Tag v="paid">Paid</Tag> : <Tag v="def">No data</Tag>}
+                  </td>
+                </tr>
+              )
+            })}
           </tbody>
         </table>
       </div>

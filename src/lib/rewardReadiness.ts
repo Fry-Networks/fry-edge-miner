@@ -10,6 +10,14 @@ export const FRY2_SIMULTANEOUS_TOKENS = [
 ] as const
 
 /**
+ * Clamp any non-finite (`NaN`, `±Infinity`), negative, or missing number to `0`
+ * so invalid or overflowed reward/multiplier values never leak into the UI.
+ */
+export function sanitizeNonNegative(value: number | null | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0
+}
+
+/**
  * 1.25 -> "1.25", 1.0 -> "1.0", 3.0 -> "3.0", 1.5 -> "1.5". `toFixed(1)`
  * rounded a real 1.25x staking tier down to a displayed "1.3x" — the label no
  * longer matched the multiplier every estimate on the page actually used.
@@ -19,7 +27,7 @@ export const FRY2_SIMULTANEOUS_TOKENS = [
  * than "1x"/"3x".
  */
 function formatMultiplier(value: number): string {
-  const twoDp = value.toFixed(2)
+  const twoDp = sanitizeNonNegative(value).toFixed(2)
   return twoDp.endsWith('0') ? twoDp.slice(0, -1) : twoDp
 }
 
@@ -59,17 +67,20 @@ export interface RewardDisplay {
 }
 
 function effectiveMultiplier(summary: RewardSummary): number {
-  if (summary.integration_multiplier !== undefined && Number.isFinite(summary.integration_multiplier)) {
-    return summary.integration_multiplier * summary.stake_multiplier
+  const cleanStake = sanitizeNonNegative(summary.stake_multiplier)
+  if (summary.integration_multiplier !== undefined) {
+    return sanitizeNonNegative(sanitizeNonNegative(summary.integration_multiplier) * cleanStake)
   }
-  if (summary.base_reward > 0 && Number.isFinite(summary.estimated_daily)) {
-    return summary.estimated_daily / summary.base_reward
+  const cleanBase = sanitizeNonNegative(summary.base_reward)
+  const cleanEst = sanitizeNonNegative(summary.estimated_daily)
+  if (cleanBase > 0) {
+    return sanitizeNonNegative(cleanEst / cleanBase)
   }
   const integ =
     summary.required_component !== undefined || summary.boost !== undefined
-      ? (summary.required_component ?? 0) + (summary.boost ?? 0)
-      : summary.proportion
-  return integ * summary.stake_multiplier
+      ? sanitizeNonNegative(summary.required_component) + sanitizeNonNegative(summary.boost)
+      : sanitizeNonNegative(summary.proportion)
+  return sanitizeNonNegative(sanitizeNonNegative(integ) * cleanStake)
 }
 
 /**
@@ -89,11 +100,11 @@ export function resolveRewardTokens(summary: RewardSummary | null | undefined): 
     return rawTokens.map((t) => {
       const name = t.name.trim()
       const asaId = t.asa_id?.trim() ?? ''
-      const baseAmountNum = Number.isFinite(t.amount) ? t.amount : 0
+      const baseAmountNum = sanitizeNonNegative(t.amount)
       const estimatedDailyNum =
-        t.estimated_daily !== undefined && Number.isFinite(t.estimated_daily)
-          ? t.estimated_daily
-          : baseAmountNum * mult
+        t.estimated_daily !== undefined
+          ? sanitizeNonNegative(t.estimated_daily)
+          : sanitizeNonNegative(baseAmountNum * mult)
       return {
         name,
         asaId,
@@ -108,8 +119,8 @@ export function resolveRewardTokens(summary: RewardSummary | null | undefined): 
   const scalarName = summary.reward_token_name?.trim()
   if (!scalarName || scalarName === DASH) return []
 
-  const baseAmountNum = Number.isFinite(summary.base_reward) ? summary.base_reward : 0
-  const estimatedDailyNum = Number.isFinite(summary.estimated_daily) ? summary.estimated_daily : 0
+  const baseAmountNum = sanitizeNonNegative(summary.base_reward)
+  const estimatedDailyNum = sanitizeNonNegative(summary.estimated_daily)
   return [
     {
       name: scalarName,
@@ -150,12 +161,16 @@ export function deriveRewardDisplay(summary: RewardSummary | null | undefined): 
   const isMultiToken = tokens.length > 1
   const primary = tokens[0]
 
+  const cleanBase = sanitizeNonNegative(summary.base_reward)
+  const cleanEstimated = sanitizeNonNegative(summary.estimated_daily)
+  const cleanStakeMult = sanitizeNonNegative(summary.stake_multiplier)
+
   const scalarNameValid = Boolean(summary.reward_token_name?.trim() && summary.reward_token_name.trim() !== DASH)
-  const rewardToken = scalarNameValid ? summary.reward_token_name : (primary?.name ?? summary.reward_token_name)
-  const rewardAsa = summary.reward_token_asa_id?.trim() ? summary.reward_token_asa_id : (primary?.asaId ?? '')
-  const usePrimaryAmounts = Boolean(primary && summary.base_reward === 0 && primary.baseAmountNum > 0)
-  const baseReward = usePrimaryAmounts && primary ? primary.baseAmount : summary.base_reward.toFixed(2)
-  const estimated = usePrimaryAmounts && primary ? primary.estimatedDaily : summary.estimated_daily.toFixed(2)
+  const rewardToken = scalarNameValid ? summary.reward_token_name.trim() : (primary?.name ?? summary.reward_token_name)
+  const rewardAsa = summary.reward_token_asa_id?.trim() ? summary.reward_token_asa_id.trim() : (primary?.asaId ?? '')
+  const usePrimaryAmounts = Boolean(primary && cleanBase === 0 && primary.baseAmountNum > 0)
+  const baseReward = usePrimaryAmounts && primary ? primary.baseAmount : cleanBase.toFixed(2)
+  const estimated = usePrimaryAmounts && primary ? primary.estimatedDaily : cleanEstimated.toFixed(2)
 
   const estimatedSummary =
     tokens.length > 0
@@ -178,7 +193,7 @@ export function deriveRewardDisplay(summary: RewardSummary | null | undefined): 
     rewardToken,
     rewardAsa,
     baseReward,
-    stakeMultiplierLabel: `${formatMultiplier(summary.stake_multiplier)}×`,
+    stakeMultiplierLabel: `${formatMultiplier(cleanStakeMult)}×`,
     stakeLabel: summary.stake_label,
     tokens,
     isMultiToken,

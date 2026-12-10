@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, it, expect } from 'vitest'
 import { formatRewardTokens } from './formatReward'
-import { deriveRewardDisplay, resolveRewardTokens, FRY2_SIMULTANEOUS_TOKENS } from './rewardReadiness'
+import { deriveRewardDisplay, resolveRewardTokens, sanitizeNonNegative, FRY2_SIMULTANEOUS_TOKENS } from './rewardReadiness'
 import {
   CORE_INTEGRATION_NAMES,
   INTEGRATIONS_DISCLOSURE,
@@ -142,19 +142,72 @@ describe('S4 — Simultaneous 3-Token FRY 2.0 Mining (fNODE, fVPN, tFRY)', () =>
     expect(resolveRewardTokens(baseSummary({ config_ready: false }))).toEqual([])
   })
 
-  it('wires multi-token display in Rewards.tsx, Dashboard.tsx, and Rust backend types/commands', () => {
+  it('sanitizeNonNegative and deriveRewardDisplay clamp NaN, Infinity, negatives, and product overflow to 0', () => {
+    expect(sanitizeNonNegative(Number.NaN)).toBe(0)
+    expect(sanitizeNonNegative(Number.POSITIVE_INFINITY)).toBe(0)
+    expect(sanitizeNonNegative(Number.NEGATIVE_INFINITY)).toBe(0)
+    expect(sanitizeNonNegative(-12.5)).toBe(0)
+    expect(sanitizeNonNegative(undefined)).toBe(0)
+    expect(sanitizeNonNegative(3.25)).toBe(3.25)
+
+    const poisoned = baseSummary({
+      base_reward: Number.NaN,
+      estimated_daily: Number.POSITIVE_INFINITY,
+      stake_multiplier: Number.NaN,
+      integration_multiplier: Number.POSITIVE_INFINITY,
+      reward_tokens: [
+        { name: 'fNODE', asa_id: '2485202024', amount: Number.NaN },
+        { name: 'fVPN', asa_id: '2485198745', amount: -5 },
+        { name: 'tFRY', asa_id: '2681521901', amount: Number.MAX_VALUE, estimated_daily: Number.POSITIVE_INFINITY },
+      ],
+    })
+    const out = deriveRewardDisplay(poisoned)
+    expect(out.baseReward).toBe('0.00')
+    expect(out.estimated).toBe('0.00')
+    expect(out.stakeMultiplierLabel).toBe('0.0×')
+    expect(out.tokens.every((t) => t.baseAmount === '0.00' || t.baseAmountNum >= 0)).toBe(true)
+    expect(out.tokens.every((t) => t.estimatedDaily === '0.00')).toBe(true)
+
+    // Overflow product (MAX_VALUE * 2 = Infinity) must also clamp cleanly to 0.00
+    const overflow = baseSummary({
+      integration_multiplier: 2.0,
+      stake_multiplier: 2.0,
+      reward_tokens: [{ name: 'fNODE', asa_id: '2485202024', amount: Number.MAX_VALUE }],
+    })
+    const overflowOut = deriveRewardDisplay(overflow)
+    expect(overflowOut.tokens[0].estimatedDaily).toBe('0.00')
+  })
+
+  it('wires multi-token display, onboarding base*stake math, unregistered guard, and Rust serde hardening', () => {
     const rewardsSrc = readRepoFile('../pages/Rewards.tsx')
     const dashboardSrc = readRepoFile('../pages/Dashboard.tsx')
+    const wizardSrc = readRepoFile('../wizard/Step2Review.tsx')
     const rustTypes = readRepoFile('../../src-tauri/src/api/types.rs')
     const rustRewards = readRepoFile('../../src-tauri/src/commands/rewards.rs')
 
+    // Rewards.tsx: multi-token panel, baseSummary, multi-token history even when scalar r.reward === 0, scoped Total Earned
     expect(rewardsSrc).toContain('rewards-multi-token-panel')
     expect(rewardsSrc).toContain('formatRewardTokens')
+    expect(rewardsSrc).toContain('baseSummary')
+    expect(rewardsSrc).toContain('hasPositiveMultiTokens')
+    expect(rewardsSrc).toContain('primary (${tokens.length} tokens)')
+
+    // Dashboard.tsx: multi-token breakdown, empty ASA guard, unregistered key zeroes per-token estimate
     expect(dashboardSrc).toContain('dashboard-multi-token-breakdown')
     expect(dashboardSrc).toContain('isMultiToken')
+    expect(dashboardSrc).toContain("rewardAsa && rewardAsa !== '—'")
+    expect(dashboardSrc).toContain("{isUnregisteredKey ? '0.00' : t.estimatedDaily}")
+
+    // Step2Review.tsx: 10/10 onboarding estimate uses baseAmountNum * stakeMult (not live 0.00 estimatedSummary)
+    expect(wizardSrc).toContain('t.baseAmountNum * stakeMult')
+    expect(wizardSrc).not.toContain('display.estimatedSummary')
+
+    // Rust serde null/integer hardening & non-negative sanitization
     expect(rustTypes).toContain('pub reward_tokens:')
-    expect(rustTypes).toContain('#[serde(default)]')
+    expect(rustTypes).toContain('deserialize_opt_asa_id')
+    expect(rustTypes).toContain('deserialize_null_default')
     expect(rustRewards).toContain('pub reward_tokens:')
+    expect(rustRewards).toContain('sanitize_non_negative')
   })
 })
 
@@ -182,13 +235,15 @@ describe('S5 — Optional 3rd-Party Integrations Disclosure', () => {
     expect(bodyLower).toContain('core integrations')
     expect(bodyLower).toContain('left off at any time')
 
-    // Short note preserves the core transparency facts concisely
+    // Short note preserves all 4 core transparency facts concisely
     const shortLower = INTEGRATIONS_DISCLOSURE_SHORT.toLowerCase()
     expect(INTEGRATIONS_DISCLOSURE_SHORT).toContain('Olostep')
     expect(INTEGRATIONS_DISCLOSURE_SHORT).toContain('Fry dVPN')
     expect(shortLower).toContain('optional')
+    expect(shortLower).toContain('to earn from one place')
     expect(shortLower).toContain('earn more')
     expect(shortLower).toContain('native software')
+    expect(shortLower).toContain('left off at any time')
   })
 
   it('Integrations.tsx, SettingsPage.tsx, Dashboard.tsx, and Step2Review.tsx import and render the canonical disclosure', () => {
