@@ -152,18 +152,29 @@ impl ApiClient {
     }
 
     pub async fn put_json<B: Serialize>(&self, path: &str, body: &B) -> Result<(), ApiError> {
+        self.put_json_text(path, body).await.map(|_| ())
+    }
+
+    /// R39: PUT JSON and return the 2xx response body text so callers (such as
+    /// PoC submission) can detect explicit backend flags like `{"registered": false}`
+    /// or `"UNREGISTERED_KEY"` even when the HTTP status is 200.
+    pub async fn put_json_text<B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<String, ApiError> {
         let token = self.bearer_token.read().unwrap().clone();
         let mut req = self.http.put(self.url(path)).json(body);
         if !token.is_empty() {
             req = req.bearer_auth(&token);
         }
         let resp = req.send().await?;
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ApiError::HttpStatus(status, body));
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(ApiError::HttpStatus(status.as_u16(), text));
         }
-        Ok(())
+        Ok(text)
     }
 
     pub async fn patch<T: DeserializeOwned, B: Serialize>(

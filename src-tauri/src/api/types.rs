@@ -227,7 +227,7 @@ pub struct RewardConfig {
     pub stake_token_name: String,
 }
 
-/// Live PoC/lease reporting health, surfaced to the UI (B2).
+/// Live PoC/lease reporting health, surfaced to the UI (B2 + R39).
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ReportingStatus {
     pub registered: bool,
@@ -237,4 +237,13 @@ pub struct ReportingStatus {
     pub consecutive_poc_failures: u32,
     pub lease_active: bool,
     pub lease_error: Option<String>,
+    /// R39: true when backend rejected this key as unregistered (403/404 or
+    /// JSON `{"registered": false}` / `"UNREGISTERED_KEY"`), or when migration
+    /// auto-generated a temporary unregistered FEM key.
+    #[serde(default)]
+    pub unregistered_key: bool,
+    #[serde(default)]
+    pub unregistered_key_reason: Option<String>,
+    #[serde(default)]
+    pub key_auto_generated_unregistered: bool,
 }

@@ -7,6 +7,8 @@ pub struct MigrationInfo {
     pub found_keys: Vec<migration::DetectedMinerKey>,
     pub wallet: Option<String>,
     pub suggested_integrations: Vec<String>,
+    pub key_auto_generated_unregistered: bool,
+    pub linked_legacy_keys: Vec<String>,
 }
 
 #[tauri::command]
@@ -20,6 +22,8 @@ pub async fn check_migration() -> Result<Option<MigrationInfo>, String> {
                 found_keys: inst.found_keys,
                 wallet: inst.wallet,
                 suggested_integrations: plan.integrations,
+                key_auto_generated_unregistered: plan.key_auto_generated_unregistered,
+                linked_legacy_keys: plan.linked_legacy_keys,
             }))
         }
         None => Ok(None),
@@ -35,18 +39,30 @@ pub async fn run_migration(
 
     let plan = migration::plan_migration(&installation, Some(wallet.clone()));
 
-    // Update config with new FEM key and wallet
+    // Update config with new FEM key, wallet, and R39/R40 migration metadata
     state
         .config
         .update(|cfg| {
             cfg.miner_key = Some(plan.fem_key.clone());
             cfg.wallet_address = Some(wallet);
+            cfg.key_auto_generated_unregistered = plan.key_auto_generated_unregistered;
+            cfg.linked_legacy_keys = plan.linked_legacy_keys.clone();
             for integration_id in &plan.integrations {
                 cfg.integrations_enabled
                     .insert(integration_id.clone(), true);
             }
         })
         .map_err(|e| e.to_string())?;
+
+    if plan.key_auto_generated_unregistered {
+        let mut st = state.reporting_status.write().unwrap();
+        st.key_auto_generated_unregistered = true;
+        st.unregistered_key = true;
+        st.unregistered_key_reason = Some(
+            "Migration could not find a registered legacy miner key and generated a temporary unregistered FEM key. Copy your migrated FEM- key from dashboard.frynetworks.com into Settings -> Device Identity.".to_string(),
+        );
+        crate::events::emit("reporting-status", st.clone());
+    }
 
     // Enable mapped integrations in registry
     {

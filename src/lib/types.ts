@@ -112,6 +112,10 @@ export interface DeviceInfo {
   registered: boolean
   /** BUG 10/RC4: optional so an older backend cannot break the UI. */
   registration_complete?: boolean
+  /** R39: true when migration auto-generated a temporary unregistered FEM key. */
+  key_auto_generated_unregistered?: boolean
+  /** R40: sibling legacy keys detected on this PC during migration. */
+  linked_legacy_keys?: string[]
 }
 
 export interface FemConfig {
@@ -125,6 +129,8 @@ export interface FemConfig {
   /** Scrubbed debug-log sink; off by default. */
   debug_logging_enabled?: boolean
   config_warning?: string | null
+  key_auto_generated_unregistered?: boolean
+  linked_legacy_keys?: string[]
   integrations_enabled: Record<string, boolean>
   api_base_url: string
   start_on_boot?: boolean
@@ -400,6 +406,9 @@ export interface ReportingStatusLike {
   consecutive_poc_failures: number
   lease_active: boolean
   lease_error?: string | null
+  unregistered_key?: boolean
+  unregistered_key_reason?: string | null
+  key_auto_generated_unregistered?: boolean
 }
 
 export interface PocConnectivityBanner {
@@ -410,6 +419,8 @@ export interface PocConnectivityBanner {
   consecutivePocFailures: number
   lastPocError: string | null
   algodIssue: string | null
+  unregisteredKey?: boolean
+  remediation?: string | null
 }
 
 const ALGOD_CONNECTIVITY_RE =
@@ -451,6 +462,27 @@ export function derivePocConnectivityBanner(
   const lastPocError = reporting?.last_poc_error ?? null
   const leaseFailed = registered && !reporting?.lease_active && Boolean(reporting?.lease_error)
   const lastPocSuccessAt = reporting?.last_poc_ok_at ?? null
+  const isUnregisteredKey = Boolean(
+    reporting?.unregistered_key || reporting?.key_auto_generated_unregistered,
+  )
+
+  if (isUnregisteredKey) {
+    return {
+      severity: 'error',
+      headline: 'UNREGISTERED KEY — NOT EARNING / NOT LINKED TO DASHBOARD',
+      detail:
+        reporting?.unregistered_key_reason ||
+        lastPocError ||
+        'This FEM miner key is not registered on the Fry Networks backend (or was auto-generated during migration). Local PoC slots are not being accepted.',
+      remediation:
+        'Copy your migrated FEM- key from dashboard.frynetworks.com and enter it in Settings → Device Identity (Switch Miner Key) so this PC links and earns rewards.',
+      unregisteredKey: true,
+      lastPocSuccessAt,
+      consecutivePocFailures: failures,
+      lastPocError,
+      algodIssue,
+    }
+  }
 
   if (registered && (failures >= 2 || leaseFailed)) {
     return {
@@ -499,7 +531,10 @@ export function derivePocConnectivityBanner(
 export function effectiveTopBarConnectivity(
   base: 'connected' | 'degraded' | 'disconnected',
   reporting: ReportingStatusLike | null | undefined,
-): 'connected' | 'degraded' | 'disconnected' {
+): 'connected' | 'degraded' | 'disconnected' | 'unregistered' {
+  if (reporting?.unregistered_key || reporting?.key_auto_generated_unregistered) {
+    return 'unregistered'
+  }
   if (base === 'disconnected') return 'disconnected'
   if (!reporting?.registered) return base
   const leaseFailed = !reporting.lease_active && Boolean(reporting.lease_error)

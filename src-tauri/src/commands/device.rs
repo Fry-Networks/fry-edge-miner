@@ -30,6 +30,10 @@ pub struct DeviceInfo {
     /// uses this to show "finishing registration" instead of silently
     /// pretending a half-registered device is done.
     pub registration_complete: bool,
+    /// R39: true when migration auto-generated a temporary unregistered FEM key.
+    pub key_auto_generated_unregistered: bool,
+    /// R40: sibling legacy keys detected on this PC during migration.
+    pub linked_legacy_keys: Vec<String>,
 }
 
 fn generate_install_id() -> String {
@@ -50,6 +54,38 @@ fn generate_install_id() -> String {
 /// this: it needs `install_id` AND `device_token` already set, so it does
 /// nothing on a first registration.
 static REGISTRATION_IN_FLIGHT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// R39: Carries an unregistered-key diagnostic from `attempt_registration_completion`
+/// back to the PoC loop without changing its signature or call-site name (which
+/// `c3_reconciler_wiring_tests` pins).
+static LAST_REG_UNREGISTERED_REASON: std::sync::RwLock<Option<String>> =
+    std::sync::RwLock::new(None);
+
+pub fn take_last_registration_unregistered_reason() -> Option<String> {
+    LAST_REG_UNREGISTERED_REASON
+        .write()
+        .ok()
+        .and_then(|mut g| g.take())
+}
+
+fn clear_reporting_unregistered_state(
+    reporting_status: &std::sync::Arc<std::sync::RwLock<crate::api::types::ReportingStatus>>,
+    registered: bool,
+) {
+    if let Ok(mut st) = reporting_status.write() {
+        st.registered = registered;
+        st.unregistered_key = false;
+        st.unregistered_key_reason = None;
+        st.key_auto_generated_unregistered = false;
+        st.consecutive_poc_failures = 0;
+        st.last_poc_error = None;
+        if !registered {
+            st.lease_active = false;
+            st.lease_error = None;
+        }
+        crate::events::emit("reporting-status", st.clone());
+    }
+}
 
 /// Whether a failed attempt may roll the config back to its own snapshot.
 ///
@@ -81,6 +117,9 @@ pub async fn attempt_registration_completion(
     config: &std::sync::Arc<crate::config::store::ConfigStore>,
     api_client: &std::sync::Arc<crate::api::client::ApiClient>,
 ) -> bool {
+    if let Ok(mut g) = LAST_REG_UNREGISTERED_REASON.write() {
+        *g = None;
+    }
     // Serialized with every other registration path: a concurrent caller finds
     // the state this one stored and returns instead of minting (and
     // invalidating) a second token.
@@ -141,6 +180,7 @@ pub async fn attempt_registration_completion(
                     c.install_id = Some(install_id.clone());
                     // Promoted: the id is no longer "pending".
                     c.pending_install_id = None;
+                    c.key_auto_generated_unregistered = false;
                     if let Some(ref t) = token {
                         c.device_token = Some(t.clone());
                     }
@@ -160,6 +200,11 @@ pub async fn attempt_registration_completion(
             true
         }
         Err(e) => {
+            if let Some(reason) = crate::poc::reporter::is_unregistered_key_error(&e) {
+                if let Ok(mut g) = LAST_REG_UNREGISTERED_REASON.write() {
+                    *g = Some(reason);
+                }
+            }
             tracing::warn!(error = %e, "Registration completion attempt failed — will retry");
             false
         }
@@ -324,6 +369,8 @@ pub async fn get_device_info(
         miner_key,
         wallet_address: wallet,
         device_name: config.device_name.clone(),
+        key_auto_generated_unregistered: config.key_auto_generated_unregistered,
+        linked_legacy_keys: config.linked_legacy_keys.clone(),
     })
 }
 
@@ -433,6 +480,7 @@ pub async fn register_device(
                     .update(|cfg| {
                         cfg.install_id = Some(install_id.clone());
                         cfg.device_token = Some(token.clone());
+                        cfg.key_auto_generated_unregistered = false;
                     })
                     .map_err(|e| e.to_string())?;
                 state.api_client.set_bearer_token(token);
@@ -442,6 +490,7 @@ pub async fn register_device(
                     .update(|cfg| {
                         cfg.install_id = Some(install_id);
                         cfg.device_token = None;
+                        cfg.key_auto_generated_unregistered = false;
                     })
                     .map_err(|e| e.to_string())?;
                 state
@@ -464,6 +513,10 @@ pub async fn register_device(
                     })
                     .ok();
             }
+
+            // R39: Clear any stale unregistered_key / failure warning immediately upon
+            // successful key registration so the UI updates without waiting for the next tick.
+            clear_reporting_unregistered_state(&state.reporting_status, true);
 
             Ok(miner_key)
         }
@@ -557,6 +610,7 @@ pub(crate) fn clear_local_identity_in(
             cfg.pending_install_id = None;
             cfg.device_token = None;
             cfg.last_reported_version = None;
+            cfg.key_auto_generated_unregistered = false;
         })
         .map_err(|e| e.to_string())?;
 
@@ -588,6 +642,7 @@ pub async fn deregister_device(
     }
 
     clear_local_identity_in(&state.config, &state.api_client)?;
+    clear_reporting_unregistered_state(&state.reporting_status, false);
 
     tracing::info!("Device deregistered");
     Ok(())
@@ -601,6 +656,7 @@ pub async fn switch_miner_key_local(
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<(), String> {
     clear_local_identity_in(&state.config, &state.api_client)?;
+    clear_reporting_unregistered_state(&state.reporting_status, false);
     tracing::info!("Local miner key cleared for key switch on this device");
     Ok(())
 }

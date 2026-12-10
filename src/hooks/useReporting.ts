@@ -13,6 +13,9 @@ export interface ReportingStatus {
   consecutive_poc_failures: number
   lease_active: boolean
   lease_error: string | null
+  unregistered_key?: boolean
+  unregistered_key_reason?: string | null
+  key_auto_generated_unregistered?: boolean
 }
 
 export function useReporting() {

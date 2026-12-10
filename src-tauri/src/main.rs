@@ -860,8 +860,20 @@ fn main() {
                 ));
             }
 
-            let reporting_status =
-                Arc::new(RwLock::new(crate::api::types::ReportingStatus::default()));
+            let reporting_status = Arc::new(RwLock::new(crate::api::types::ReportingStatus {
+                registered: cfg.miner_key.is_some(),
+                key_auto_generated_unregistered: cfg.key_auto_generated_unregistered,
+                unregistered_key: cfg.key_auto_generated_unregistered,
+                unregistered_key_reason: if cfg.key_auto_generated_unregistered {
+                    Some(
+                        "Migration generated a temporary unregistered FEM key. Copy your migrated FEM- key from dashboard.frynetworks.com into Settings -> Device Identity."
+                            .to_string(),
+                    )
+                } else {
+                    None
+                },
+                ..Default::default()
+            }));
 
             // B6: reconcile OS autostart with the persisted setting at startup.
             {
@@ -959,8 +971,23 @@ fn main() {
                         commands::device::REGISTRATION_RETRY_COOLDOWN,
                     ) {
                         *poc_registration_at.write().unwrap() = Some(std::time::Instant::now());
-                        commands::device::attempt_registration_completion(&poc_config, &poc_client)
-                            .await;
+                        let completed = commands::device::attempt_registration_completion(
+                            &poc_config,
+                            &poc_client,
+                        )
+                        .await;
+                        let unreg_reason =
+                            commands::device::take_last_registration_unregistered_reason();
+                        if completed {
+                            let mut st = poc_reporting.write().unwrap();
+                            st.unregistered_key = false;
+                            st.unregistered_key_reason = None;
+                            st.key_auto_generated_unregistered = false;
+                        } else if let Some(reason) = unreg_reason {
+                            let mut st = poc_reporting.write().unwrap();
+                            st.unregistered_key = true;
+                            st.unregistered_key_reason = Some(reason);
+                        }
                     }
 
                     if let Some(ref key) = cfg.miner_key {
@@ -971,35 +998,61 @@ fn main() {
                             poc::reporter::build_poc_doc(key, &reg, &health_map)
                         };
                         let wrapped = api::types::PocDocumentWrapper { document: doc };
-                        // B2: retry once after a short delay, then record the
-                        // outcome so the UI shows truthful reporting state.
+                        // B2 + R39: retry once after a short delay (unless clearly
+                        // rejected as unregistered), then classify the backend verdict
+                        // so unregistered keys NEVER appear Active / increment 1..144.
                         let mut poc_result = poc_client
-                            .put_json(&format!("/PoC/{}/hardware", key), &wrapped)
+                            .put_json_text(&format!("/PoC/{}/hardware", key), &wrapped)
                             .await;
-                        if let Err(ref e) = poc_result {
-                            tracing::warn!(error = %e, "PoC submission failed — retrying once");
+                        let mut verdict = poc::reporter::classify_poc_response(&poc_result);
+                        if !verdict.accepted && !verdict.unregistered_key {
+                            if let Err(ref e) = poc_result {
+                                tracing::warn!(error = %e, "PoC submission failed — retrying once");
+                            }
                             tokio::time::sleep(Duration::from_secs(5)).await;
                             poc_result = poc_client
-                                .put_json(&format!("/PoC/{}/hardware", key), &wrapped)
+                                .put_json_text(&format!("/PoC/{}/hardware", key), &wrapped)
                                 .await;
+                            verdict = poc::reporter::classify_poc_response(&poc_result);
                         }
                         {
                             let mut st = poc_reporting.write().unwrap();
                             st.registered = true;
+                            st.key_auto_generated_unregistered = cfg.key_auto_generated_unregistered;
                             st.last_tick_at = Some(chrono::Utc::now().to_rfc3339());
-                            match &poc_result {
-                                Ok(_) => {
-                                    st.last_poc_ok_at = Some(chrono::Utc::now().to_rfc3339());
-                                    st.last_poc_error = None;
-                                    st.consecutive_poc_failures = 0;
-                                }
-                                Err(e) => {
-                                    st.last_poc_error = Some(e.to_string());
-                                    st.consecutive_poc_failures =
-                                        st.consecutive_poc_failures.saturating_add(1);
-                                    tracing::warn!(error = %e, failures = st.consecutive_poc_failures, "PoC submission failed after retry");
-                                }
+                            if verdict.accepted {
+                                st.last_poc_ok_at = Some(chrono::Utc::now().to_rfc3339());
+                                st.last_poc_error = None;
+                                st.consecutive_poc_failures = 0;
+                                st.unregistered_key = false;
+                                st.unregistered_key_reason = None;
+                                st.key_auto_generated_unregistered = false;
+                            } else if verdict.unregistered_key {
+                                let reason = verdict
+                                    .unregistered_key_reason
+                                    .clone()
+                                    .unwrap_or_else(|| "UNREGISTERED_KEY".to_string());
+                                st.unregistered_key = true;
+                                st.unregistered_key_reason = Some(reason.clone());
+                                st.last_poc_error = Some(reason.clone());
+                                st.consecutive_poc_failures =
+                                    st.consecutive_poc_failures.saturating_add(1);
+                                tracing::warn!(
+                                    reason = %reason,
+                                    failures = st.consecutive_poc_failures,
+                                    "PoC rejected: unregistered miner key"
+                                );
+                            } else if let Err(ref e) = poc_result {
+                                st.last_poc_error = Some(e.to_string());
+                                st.consecutive_poc_failures =
+                                    st.consecutive_poc_failures.saturating_add(1);
+                                tracing::warn!(error = %e, failures = st.consecutive_poc_failures, "PoC submission failed after retry");
                             }
+                        }
+                        if verdict.accepted && cfg.key_auto_generated_unregistered {
+                            let _ = poc_config.update(|c| {
+                                c.key_auto_generated_unregistered = false;
+                            });
                         }
                         // --- 401 recovery: the server no longer recognises this
                         // device token. Clear it, re-register on the shared token,
@@ -1040,34 +1093,61 @@ fn main() {
                             .await
                             {
                                 poc_result = poc_client
-                                    .put_json(&format!("/PoC/{}/hardware", key), &wrapped)
+                                    .put_json_text(&format!("/PoC/{}/hardware", key), &wrapped)
                                     .await;
-                                let mut st = poc_reporting.write().unwrap();
-                                match &poc_result {
-                                    Ok(_) => {
+                                verdict = poc::reporter::classify_poc_response(&poc_result);
+                                {
+                                    let mut st = poc_reporting.write().unwrap();
+                                    if verdict.accepted {
                                         st.last_poc_ok_at = Some(chrono::Utc::now().to_rfc3339());
                                         st.last_poc_error = None;
                                         st.consecutive_poc_failures = 0;
-                                        tracing::info!("PoC submission recovered after token refresh");
-                                    }
-                                    Err(e) => {
+                                        st.unregistered_key = false;
+                                        st.unregistered_key_reason = None;
+                                        st.key_auto_generated_unregistered = false;
+                                        tracing::info!(
+                                            "PoC submission recovered after token refresh"
+                                        );
+                                    } else if verdict.unregistered_key {
+                                        let reason = verdict
+                                            .unregistered_key_reason
+                                            .clone()
+                                            .unwrap_or_else(|| "UNREGISTERED_KEY".to_string());
+                                        st.unregistered_key = true;
+                                        st.unregistered_key_reason = Some(reason.clone());
+                                        st.last_poc_error = Some(reason);
+                                        tracing::warn!(
+                                            "PoC still rejected as unregistered key after token recovery"
+                                        );
+                                    } else if let Err(ref e) = poc_result {
                                         st.last_poc_error = Some(e.to_string());
                                         tracing::warn!(error = %e, "PoC submission still failing after token recovery");
                                     }
                                 }
+                                if verdict.accepted && cfg.key_auto_generated_unregistered {
+                                    let _ = poc_config.update(|c| {
+                                        c.key_auto_generated_unregistered = false;
+                                    });
+                                }
                             }
                         }
 
+                        // R39: ONLY record a local PoC slot hit (1..144) when the
+                        // backend actually accepted the PoC submission.
                         if let Some(slot) = wrapped.document.slots.first() {
-                            if let Err(e) = poc_cache_loop.append(slot) {
+                            if let Err(e) = poc::reporter::record_poc_slot_if_accepted(
+                                &poc_cache_loop,
+                                slot,
+                                &verdict,
+                            ) {
                                 tracing::warn!(error = %e, "PoC slot cache append failed");
                             }
                         }
 
-                        // --- Retry queue: keep failed slots, backfill on recovery ---
+                        // --- Retry queue: keep transiently failed slots, backfill on recovery ---
                         let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
-                        match &poc_result {
-                            Err(_) => {
+                        if !verdict.accepted {
+                            if !verdict.unregistered_key {
                                 let slot_number = wrapped
                                     .document
                                     .slots
@@ -1081,35 +1161,34 @@ fn main() {
                                     "PoC slot queued for retry"
                                 );
                             }
-                            Ok(_) => {
-                                // Current slot first (heartbeat freshness), then a
-                                // bounded backlog drain; stop at the first failure.
-                                if !retry_queue.is_empty() {
-                                    let batch = retry_queue.take_batch(&today, 12);
-                                    let mut resubmitted = 0usize;
-                                    for entry in batch {
-                                        let rewrapped = api::types::PocDocumentWrapper {
-                                            document: entry.doc.clone(),
-                                        };
-                                        match poc_client
-                                            .put_json(&format!("/PoC/{}/hardware", key), &rewrapped)
-                                            .await
-                                        {
-                                            Ok(()) => resubmitted += 1,
-                                            Err(e) => {
-                                                tracing::warn!(error = %e, slot = entry.slot_number, "Backlog resubmit failed — keeping for next tick");
-                                                retry_queue.requeue(entry);
-                                                break;
-                                            }
+                        } else {
+                            // Current slot first (heartbeat freshness), then a
+                            // bounded backlog drain; stop at the first failure.
+                            if !retry_queue.is_empty() {
+                                let batch = retry_queue.take_batch(&today, 12);
+                                let mut resubmitted = 0usize;
+                                for entry in batch {
+                                    let rewrapped = api::types::PocDocumentWrapper {
+                                        document: entry.doc.clone(),
+                                    };
+                                    match poc_client
+                                        .put_json(&format!("/PoC/{}/hardware", key), &rewrapped)
+                                        .await
+                                    {
+                                        Ok(()) => resubmitted += 1,
+                                        Err(e) => {
+                                            tracing::warn!(error = %e, slot = entry.slot_number, "Backlog resubmit failed — keeping for next tick");
+                                            retry_queue.requeue(entry);
+                                            break;
                                         }
                                     }
-                                    if resubmitted > 0 {
-                                        tracing::info!(
-                                            resubmitted,
-                                            remaining = retry_queue.len(),
-                                            "PoC backlog slots resubmitted"
-                                        );
-                                    }
+                                }
+                                if resubmitted > 0 {
+                                    tracing::info!(
+                                        resubmitted,
+                                        remaining = retry_queue.len(),
+                                        "PoC backlog slots resubmitted"
+                                    );
                                 }
                             }
                         }

@@ -106,6 +106,15 @@ pub struct FemConfig {
     /// to `<app_log_dir>/debug-logs/` for the user to hand to support.
     #[serde(default)]
     pub debug_logging_enabled: bool,
+    /// R39: true when FryHub migration fell back to generating a fresh FEM- key
+    /// without a verified legacy key file. Skipped when false so upgrades remain
+    /// byte-identical for existing configs (`schema_migration_tests`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub key_auto_generated_unregistered: bool,
+    /// R40: all sibling legacy keys detected on this PC during migration (e.g.,
+    /// RDN + AEM/Olostep + BM) so none are silently dropped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_legacy_keys: Vec<String>,
     /// B3: every key in fem_config.json this build does not recognise.
     ///
     /// `ConfigStore` saves by serializing this whole struct over the file, so
@@ -128,6 +137,10 @@ impl FemConfig {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 fn default_api_base_url() -> String {
@@ -184,6 +197,8 @@ impl Default for FemConfig {
             storage_dir: None,
             pending_install_id: None,
             debug_logging_enabled: false,
+            key_auto_generated_unregistered: false,
+            linked_legacy_keys: Vec::new(),
             extra: serde_json::Map::new(),
         }
     }

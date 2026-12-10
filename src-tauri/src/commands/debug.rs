@@ -9,7 +9,7 @@ use std::path::PathBuf;
 pub async fn export_debug_bundle(
     destination: Option<String>,
     app: tauri::AppHandle,
-    _state: tauri::State<'_, crate::AppState>,
+    state: tauri::State<'_, crate::AppState>,
 ) -> Result<String, String> {
     use std::io::Write;
     use tauri::Manager;
@@ -65,8 +65,11 @@ pub async fn export_debug_bundle(
         }
     }
 
-    // Add scrubbed system info
-    let sysinfo = collect_scrubbed_sysinfo();
+    // Add scrubbed system info + R39/R40 reporting/registration diagnostics
+    let reporting_snapshot = state.reporting_status.read().ok().map(|s| s.clone());
+    let linked_legacy_count = state.config.get().linked_legacy_keys.len();
+    let sysinfo =
+        collect_scrubbed_sysinfo_with_reporting(reporting_snapshot.as_ref(), linked_legacy_count);
     let options: zip::write::FileOptions<()> = Default::default();
     zip.start_file("sysinfo.txt", options)
         .map_err(|e| e.to_string())?;
@@ -177,6 +180,46 @@ fn collect_scrubbed_sysinfo() -> String {
     info.push_str(&format!("Version: {}\n", env!("CARGO_PKG_VERSION")));
     info.push_str(&format!("Build time: {}\n", env!("CARGO_PKG_VERSION")));
 
+    info
+}
+
+/// R39/R40: Append scrubbed PoC/registration warning status to `sysinfo.txt`
+/// so support debug bundles immediately flag unregistered FEM keys and same-PC
+/// legacy consolidation count without exposing raw keys, usernames, or hostnames.
+pub fn collect_scrubbed_sysinfo_with_reporting(
+    reporting: Option<&crate::api::types::ReportingStatus>,
+    linked_legacy_keys_count: usize,
+) -> String {
+    let mut info = collect_scrubbed_sysinfo();
+    info.push_str("\n=== Registration & PoC Status (Scrubbed) ===\n");
+    if let Some(r) = reporting {
+        info.push_str(&format!("registered: {}\n", r.registered));
+        info.push_str(&format!("unregistered_key: {}\n", r.unregistered_key));
+        info.push_str(&format!(
+            "key_auto_generated_unregistered: {}\n",
+            r.key_auto_generated_unregistered
+        ));
+        if r.unregistered_key || r.key_auto_generated_unregistered {
+            info.push_str("warning: UNREGISTERED KEY — NOT EARNING / NOT LINKED TO DASHBOARD\n");
+        }
+        if let Some(ref reason) = r.unregistered_key_reason {
+            info.push_str(&format!(
+                "unregistered_key_reason: {}\n",
+                scrubber::scrub_line(reason)
+            ));
+        }
+        info.push_str(&format!(
+            "consecutive_poc_failures: {}\n",
+            r.consecutive_poc_failures
+        ));
+        info.push_str(&format!("lease_active: {}\n", r.lease_active));
+    } else {
+        info.push_str("reporting_status: unavailable\n");
+    }
+    info.push_str(&format!(
+        "linked_legacy_keys_count: {}\n",
+        linked_legacy_keys_count
+    ));
     info
 }
 

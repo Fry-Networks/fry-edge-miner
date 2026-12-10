@@ -19,6 +19,7 @@ import {
   countActive,
   isActive
 } from '../lib/rewardModel'
+import { CONSOLIDATION_BANNER_COPY } from '../lib/legacyConsolidation'
 import type { DockerProgress, SystemStatus } from '../lib/types'
 
 const CATEGORY_ICONS: Record<IntegrationCategory, LucideIcon> = {
@@ -117,6 +118,20 @@ export default function Integrations({
         >
           Required {requiredActive}/{REQUIRED_INTEGRATIONS.length} · +{boostDisplayPct(counts)}% boost
         </div>
+      </div>
+      <div
+        data-testid="integrations-consolidation-note"
+        style={{
+          background: 'var(--s1)',
+          border: '1px solid var(--b0)',
+          borderRadius: 'var(--rad)',
+          padding: '8px 14px',
+          fontFamily: 'var(--fb)',
+          fontSize: 11,
+          color: 'var(--t2)'
+        }}
+      >
+        {CONSOLIDATION_BANNER_COPY}
       </div>
       {dockerProgress && (
         <div

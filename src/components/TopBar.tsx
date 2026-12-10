@@ -4,7 +4,7 @@ import { APP_VERSION } from '../lib/version'
 
 interface TopBarProps {
   page: NavPage
-  connectivity: 'connected' | 'degraded' | 'disconnected'
+  connectivity: 'connected' | 'degraded' | 'disconnected' | 'unregistered'
   /** Non-ready docker state to surface as a chip, or null/undefined to hide. */
   docker?: string | null
 }
@@ -16,9 +16,10 @@ const DOCKER_CHIP_LABEL: Record<string, string> = {
 }
 
 const CONNECTIVITY_STYLE = {
-  connected:    { dot: 'run' as const,     label: 'Connected',    col: 'var(--teal)' },
-  degraded:     { dot: 'warn' as const,    label: 'Degraded',     col: 'var(--amb)'  },
-  disconnected: { dot: 'stopped' as const, label: 'Disconnected', col: 'var(--red)'  },
+  connected:    { dot: 'run' as const,     label: 'Connected',        col: 'var(--teal)' },
+  degraded:     { dot: 'warn' as const,    label: 'Degraded',         col: 'var(--amb)'  },
+  disconnected: { dot: 'stopped' as const, label: 'Disconnected',     col: 'var(--red)'  },
+  unregistered: { dot: 'stopped' as const, label: 'Unregistered Key', col: 'var(--red)'  },
 }
 
 const L: Record<NavPage, string> = {

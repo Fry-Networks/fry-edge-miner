@@ -170,6 +170,11 @@ function PocConnectivityNotice({ banner }: { banner: PocConnectivityBannerData }
         <strong>{banner.headline}.</strong>{' '}
         {condenseError(banner.detail)}
       </div>
+      {banner.remediation && (
+        <div style={{ fontSize: 11, color: 'var(--txt)', fontWeight: 500 }}>
+          {banner.remediation}
+        </div>
+      )}
       {(banner.consecutivePocFailures > 0 || banner.lastPocSuccessAt || banner.algodIssue) && (
         <div style={{ fontSize: 11, color: 'var(--t1)', display: 'flex', gap: 12, flexWrap: 'wrap' }}>
           {banner.consecutivePocFailures > 0 && (
@@ -268,7 +273,7 @@ function HardeningWarningBanner({
   )
 }
 
-function AppShell({ deviceName, minerKey, deregister, deviceError }: { deviceName: string; minerKey?: string; deregister: (force?: boolean) => Promise<void>; deviceError: string | null }) {
+function AppShell({ deviceName, minerKey, linkedLegacyKeys, deregister, deviceError }: { deviceName: string; minerKey?: string; linkedLegacyKeys?: string[]; deregister: (force?: boolean) => Promise<void>; deviceError: string | null }) {
   const [page, setPage] = useState<NavPage>('dashboard')
   const {
     integrations,
@@ -378,7 +383,7 @@ function AppShell({ deviceName, minerKey, deregister, deviceError }: { deviceNam
           />
         )}
         <div style={{ flex: 1, overflow: 'hidden' }}>
-          {page === 'dashboard' && <Dashboard intgs={integrations} system={system} showReportingBanner={false} />}
+          {page === 'dashboard' && <Dashboard intgs={integrations} system={system} showReportingBanner={false} minerKey={minerKey} linkedLegacyKeys={linkedLegacyKeys} />}
           {page === 'integrations' &&
             (integrations.length === 0 && error ? (
               <IntegrationsErrorCard error={error} onRetry={refetch} />
@@ -450,7 +455,7 @@ export default function FEMApp() {
     effectivePhase === 'wizard' ? (
       <Wizard onDone={(name) => { setDeviceName(name); setPhase('app') }} />
     ) : (
-      <AppShell deviceName={deviceName || 'FEM Device'} minerKey={device?.miner_key ?? undefined} deregister={deregister} deviceError={deviceError} />
+      <AppShell deviceName={deviceName || 'FEM Device'} minerKey={device?.miner_key ?? undefined} linkedLegacyKeys={device?.linked_legacy_keys} deregister={deregister} deviceError={deviceError} />
     )
 
   return (
