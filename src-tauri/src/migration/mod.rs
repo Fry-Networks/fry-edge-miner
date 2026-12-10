@@ -15,6 +15,7 @@ const MINER_PREFIXES: &[(&str, &str)] = &[
     ("RDN", "Compute Node"),
     ("SDN", "Storage Decentralization Node"),
     ("SVN", "Storage Validator Node"),
+    ("HWM", "Hardware Weather Miner"),
     ("IDM", "Indoor Decibel Miner"),
     ("ODM", "Outdoor Decibel Miner"),
     ("ISM", "Indoor Satellite Miner"),
@@ -24,6 +25,7 @@ const MINER_PREFIXES: &[(&str, &str)] = &[
 /// Map from old FryHub miner type to FEM integration IDs
 fn map_type_to_integrations(miner_type: &str) -> Vec<&'static str> {
     match miner_type {
+        "AEM" => vec!["aem"],
         "BM" => vec!["mysterium"],
         // Presearch removed 2026-07 (project shut down) — RDN now maps to diiisco only.
         "RDN" => vec!["diiisco"],
@@ -52,6 +54,13 @@ pub struct MigrationPlan {
     pub integrations: Vec<String>,
     pub wallet: Option<String>,
     pub source_keys: Vec<String>,
+    /// R39: true when no valid registered legacy key could be adopted and a
+    /// fresh random FEM- key was generated as fallback. The UI must warn the
+    /// user that this key is unregistered until entered/verified on dashboard.
+    pub key_auto_generated_unregistered: bool,
+    /// R40: all valid sibling legacy keys detected on this PC so none are
+    /// silently dropped during consolidation under 1 active FEM- key.
+    pub linked_legacy_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +68,8 @@ pub struct MigrationResult {
     pub fem_key: String,
     pub enabled_integrations: Vec<String>,
     pub migrated_keys: Vec<String>,
+    pub key_auto_generated_unregistered: bool,
+    pub linked_legacy_keys: Vec<String>,
 }
 
 /// Detect FryHub installation by scanning a given data directory
@@ -114,20 +125,48 @@ pub fn detect_fryhub() -> Option<FryHubInstallation> {
     None // FryHub legacy data only existed on Windows
 }
 
-/// Search a miner directory for key files
+/// Extract a valid legacy/FEM miner key (`PREFIX-<32 alnum chars>`) from text, JSON, or `.env` content.
+fn extract_legacy_key_from_text(content: &str) -> Option<String> {
+    const KNOWN_PREFIXES: &[&str] = &[
+        "RDN-", "BM-", "AEM-", "SDN-", "SVN-", "HWM-", "IDM-", "ODM-", "ISM-", "OSM-", "FEM-",
+    ];
+    for prefix in KNOWN_PREFIXES {
+        let mut search_from = 0;
+        while let Some(rel) = content[search_from..].find(prefix) {
+            let start = search_from + rel;
+            let body_start = start + prefix.len();
+            let rest = &content[body_start..];
+            let body: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if body.len() == 32 {
+                let candidate = format!("{}{}", prefix, body);
+                if fem_twin(&candidate).is_some() {
+                    return Some(candidate);
+                }
+            }
+            search_from = body_start;
+        }
+    }
+    None
+}
+
+/// Search a miner directory for key files (`config/miner_key.txt` plus sibling JSON/env/txt files).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn find_miner_key_in_dir(dir: &Path, code: &str) -> Option<DetectedMinerKey> {
-    // Check for config/miner_key.txt or similar key storage
+    let display = MINER_PREFIXES
+        .iter()
+        .find(|(p, _)| *p == code)
+        .map(|(_, n)| n.to_string())
+        .unwrap_or_else(|| format!("Unknown ({})", code));
+
+    // Primary location: config/miner_key.txt (keeps test fixtures & simple key files exact)
     let key_file = dir.join("config").join("miner_key.txt");
     if key_file.exists() {
         if let Ok(content) = std::fs::read_to_string(&key_file) {
             let key = content.trim().to_string();
             if !key.is_empty() {
-                let display = MINER_PREFIXES
-                    .iter()
-                    .find(|(p, _)| *p == code)
-                    .map(|(_, n)| n.to_string())
-                    .unwrap_or_else(|| format!("Unknown ({})", code));
                 return Some(DetectedMinerKey {
                     key,
                     miner_type: code.to_string(),
@@ -137,13 +176,32 @@ fn find_miner_key_in_dir(dir: &Path, code: &str) -> Option<DetectedMinerKey> {
         }
     }
 
+    // R39: Check sibling config / JSON / env key files before falling back to *-DETECTED
+    let sibling_candidates = [
+        dir.join("miner_key.txt"),
+        dir.join("config").join("key.txt"),
+        dir.join("config").join("config.json"),
+        dir.join("config").join("settings.json"),
+        dir.join("config.json"),
+        dir.join("config").join(".env"),
+        dir.join(".env"),
+    ];
+    for path in sibling_candidates {
+        if path.exists() {
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                if let Some(key) = extract_legacy_key_from_text(&content) {
+                    return Some(DetectedMinerKey {
+                        key,
+                        miner_type: code.to_string(),
+                        display_name: display,
+                    });
+                }
+            }
+        }
+    }
+
     // Also check directory name pattern for active installs
     if dir.join("config").exists() {
-        let display = MINER_PREFIXES
-            .iter()
-            .find(|(p, _)| *p == code)
-            .map(|(_, n)| n.to_string())
-            .unwrap_or_else(|| format!("Unknown ({})", code));
         return Some(DetectedMinerKey {
             key: format!("{}-DETECTED", code),
             miner_type: code.to_string(),
@@ -165,12 +223,13 @@ fn fem_twin(legacy_key: &str) -> Option<String> {
 /// Plan a migration from FryHub miner keys to FEM
 pub fn plan_migration(installation: &FryHubInstallation, wallet: Option<String>) -> MigrationPlan {
     // Keep the registered identity: a freshly generated key is an unregistered stub, so the
-    // migrated client would heartbeat while the user's registered device stayed dark (OOS-C8-11).
-    let fem_key = installation
+    // migrated client would heartbeat while the user's registered device stayed dark (OOS-C8-11 / R39).
+    let adopted_fem_key = installation
         .found_keys
         .iter()
-        .find_map(|k| fem_twin(&k.key))
-        .unwrap_or_else(miner_key::generate);
+        .find_map(|k| fem_twin(&k.key));
+    let key_auto_generated_unregistered = adopted_fem_key.is_none();
+    let fem_key = adopted_fem_key.unwrap_or_else(miner_key::generate);
 
     let mut integrations: Vec<String> = Vec::new();
     let source_keys: Vec<String> = installation
@@ -178,6 +237,15 @@ pub fn plan_migration(installation: &FryHubInstallation, wallet: Option<String>)
         .iter()
         .map(|k| k.key.clone())
         .collect();
+
+    // R40: Record every valid detected sibling legacy key so none are silently dropped.
+    let mut linked_legacy_keys: Vec<String> = Vec::new();
+    for k in &installation.found_keys {
+        let trimmed = k.key.trim();
+        if fem_twin(trimmed).is_some() && !linked_legacy_keys.iter().any(|x| x == trimmed) {
+            linked_legacy_keys.push(trimmed.to_string());
+        }
+    }
 
     for key in &installation.found_keys {
         for integration in map_type_to_integrations(&key.miner_type) {
@@ -191,6 +259,8 @@ pub fn plan_migration(installation: &FryHubInstallation, wallet: Option<String>)
         fem_key = fem_key,
         integrations = ?integrations,
         source_count = source_keys.len(),
+        linked_legacy_count = linked_legacy_keys.len(),
+        key_auto_generated_unregistered = key_auto_generated_unregistered,
         "Migration plan created"
     );
 
@@ -199,6 +269,8 @@ pub fn plan_migration(installation: &FryHubInstallation, wallet: Option<String>)
         integrations,
         wallet: wallet.or(installation.wallet.clone()),
         source_keys,
+        key_auto_generated_unregistered,
+        linked_legacy_keys,
     }
 }
 
@@ -210,6 +282,8 @@ pub fn execute_migration(plan: &MigrationPlan) -> MigrationResult {
         fem_key: plan.fem_key.clone(),
         enabled_integrations: plan.integrations.clone(),
         migrated_keys: plan.source_keys.clone(),
+        key_auto_generated_unregistered: plan.key_auto_generated_unregistered,
+        linked_legacy_keys: plan.linked_legacy_keys.clone(),
     }
 }
 
@@ -393,3 +467,7 @@ mod tests {
         assert_eq!(plan.fem_key, format!("FEM-{}", a));
     }
 }
+
+#[cfg(test)]
+#[path = "r39_r40_migration_key_tests.rs"]
+mod r39_r40_migration_key_tests;

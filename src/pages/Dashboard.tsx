@@ -17,6 +17,7 @@ import { rewardBreakdown } from '../lib/rewardBreakdown'
 import { SDK_REPORT_LINE } from '../lib/support'
 import { sdkActiveLine, sdkCounts, splitByRewardRole, splitByTier, tierCounts } from '../lib/tierSplit'
 import { deriveRewardDisplay } from '../lib/rewardReadiness'
+import { summarizeLegacyConsolidation } from '../lib/legacyConsolidation'
 import {
   derivePocConnectivityBanner,
   type HealthStatus,
@@ -50,6 +51,9 @@ interface DashboardProps {
   system?: SystemStatus | null
   /** AppShell already renders the global PoC/Algod connectivity banner across all pages. */
   showReportingBanner?: boolean
+  /** R40: Active FEM key + detected same-PC legacy keys for consolidation visibility. */
+  minerKey?: string
+  linkedLegacyKeys?: string[]
 }
 
 /**
@@ -131,9 +135,13 @@ function MiniCard({
   )
 }
 
-export default function Dashboard({ intgs, system, showReportingBanner = true }: DashboardProps) {
+export default function Dashboard({ intgs, system, showReportingBanner = true, minerKey, linkedLegacyKeys }: DashboardProps) {
   const { rewards } = useRewards()
   const reporting = useReporting()
+  const isUnregisteredKey = Boolean(
+    reporting?.unregistered_key || reporting?.key_auto_generated_unregistered,
+  )
+  const legacyConsolidation = summarizeLegacyConsolidation(minerKey, linkedLegacyKeys)
   // G4 review finding 15: same formula as Integrations.tsx's dockerNotReady,
   // so a tile can agree with the card on whether a docker-requiring
   // integration is 'Unavailable' rather than merely 'Not installed'.
@@ -202,6 +210,50 @@ export default function Dashboard({ intgs, system, showReportingBanner = true }:
         >
           <strong>{pocBanner.headline}.</strong>{' '}
           {condenseError(pocBanner.detail)}
+          {pocBanner.remediation && (
+            <div style={{ marginTop: 4, color: 'var(--txt)', fontWeight: 500 }}>
+              {pocBanner.remediation}
+            </div>
+          )}
+        </div>
+      )}
+      {legacyConsolidation && (
+        <div
+          data-testid="dashboard-legacy-consolidation"
+          style={{
+            padding: '10px 14px',
+            background: 'var(--s2)',
+            border: '1px solid var(--b1)',
+            borderRadius: 'var(--rad)',
+            fontFamily: 'var(--fb)',
+            fontSize: 12,
+            color: 'var(--t1)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6
+          }}
+        >
+          <div style={{ fontWeight: 600, color: 'var(--txt)' }}>{legacyConsolidation.headline}</div>
+          <div>{legacyConsolidation.guidance}</div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {legacyConsolidation.mappings.map((m) => (
+              <span
+                key={m.legacyKey}
+                style={{
+                  fontFamily: 'var(--fm)',
+                  fontSize: 10,
+                  padding: '2px 7px',
+                  borderRadius: 'var(--radsm)',
+                  background: 'var(--s1)',
+                  border: '1px solid var(--b0)',
+                  color: m.isActivePrimary ? 'var(--teal)' : 'var(--t2)'
+                }}
+              >
+                {m.prefix} → {m.femTwin ?? m.legacyKey}
+                {m.isActivePrimary ? ' (active)' : ' (consolidated)'}
+              </span>
+            ))}
+          </div>
         </div>
       )}
       <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
@@ -213,8 +265,8 @@ export default function Dashboard({ intgs, system, showReportingBanner = true }:
           sub2={sdkLine ?? undefined}
           accent="var(--teal)"
         />
-        <StatCard Icon={Coins} label="Daily Estimate" value={estimated} sub={`${rewardToken} (ASA ${rewardAsa})`} accent="var(--amb)" />
-        <StatCard Icon={Activity} label="PoC Score" value={(slotHits / 144).toFixed(3)} sub={`${slotHits} / 144 slot hits today`} accent="var(--red)" />
+        <StatCard Icon={Coins} label="Daily Estimate" value={isUnregisteredKey ? '0.00' : estimated} sub={isUnregisteredKey ? 'UNREGISTERED KEY — NOT EARNING' : `${rewardToken} (ASA ${rewardAsa})`} accent={isUnregisteredKey ? 'var(--red)' : 'var(--amb)'} />
+        <StatCard Icon={Activity} label="PoC Score" value={isUnregisteredKey ? '0.000' : (slotHits / 144).toFixed(3)} sub={isUnregisteredKey ? '0 / 144 (unregistered key)' : `${slotHits} / 144 slot hits today`} accent="var(--red)" />
       </div>
 
       {intgs.length === 0 ? (
@@ -325,10 +377,17 @@ export default function Dashboard({ intgs, system, showReportingBanner = true }:
                 </span>
               </div>
               <div style={{ fontFamily: 'var(--fb)', fontSize: 11, color: 'var(--t2)' }}>Today · 144 slots</div>
+              {isUnregisteredKey && (
+                <div style={{ fontFamily: 'var(--fb)', fontSize: 10, color: 'var(--red)', marginTop: 2 }}>
+                  Unregistered key — slots not accepted
+                </div>
+              )}
             </div>
-            <span style={{ fontFamily: 'var(--fm)', fontSize: 11, color: 'var(--teal)' }}>{slotHits}/144</span>
+            <span style={{ fontFamily: 'var(--fm)', fontSize: 11, color: isUnregisteredKey ? 'var(--red)' : 'var(--teal)' }}>
+              {isUnregisteredKey ? '0/144' : `${slotHits}/144`}
+            </span>
           </div>
-          <PoCGrid slots={rewards.slots} />
+          <PoCGrid slots={isUnregisteredKey ? rewards.slots.map(() => ({ done: false, pass: null })) : rewards.slots} />
           <div style={{ display: 'flex', justifyContent: 'space-between' }}>
             {['00:00', '06:00', '12:00', '18:00', '23:50'].map((t) => (
               <span key={t} style={{ fontFamily: 'var(--fm)', fontSize: 8, color: 'var(--t2)' }}>{t}</span>

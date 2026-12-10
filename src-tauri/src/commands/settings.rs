@@ -27,6 +27,10 @@ pub struct FemConfigView {
     pub debug_logging_enabled: bool,
     /// Primary config file path on disk, exposed in Settings so users can locate it.
     pub config_path: Option<String>,
+    /// R39: true when migration auto-generated an unregistered FEM key.
+    pub key_auto_generated_unregistered: bool,
+    /// R40: sibling legacy keys detected on this PC during FryHub migration.
+    pub linked_legacy_keys: Vec<String>,
 }
 
 impl From<FemConfig> for FemConfigView {
@@ -49,6 +53,8 @@ impl From<FemConfig> for FemConfigView {
                 .into_owned(),
             debug_logging_enabled: cfg.debug_logging_enabled,
             config_path: None,
+            key_auto_generated_unregistered: cfg.key_auto_generated_unregistered,
+            linked_legacy_keys: cfg.linked_legacy_keys,
         }
     }
 }

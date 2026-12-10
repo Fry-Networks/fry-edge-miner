@@ -236,6 +236,146 @@ pub fn build_poc_doc(
     }
 }
 
+/// R39: Classified verdict for a PoC hardware PUT response.
+/// Local PoC slot cache (`1..144`) may ONLY be appended when `accepted == true`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PocSubmitVerdict {
+    pub accepted: bool,
+    pub unregistered_key: bool,
+    pub unregistered_key_reason: Option<String>,
+}
+
+fn body_indicates_unregistered_key(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed.starts_with('<') {
+        // Ignore empty bodies and HTML WAF/CDN error pages.
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        // Explicit server confirmation that the key IS registered always wins.
+        if val.get("registered").and_then(|v| v.as_bool()) == Some(true) {
+            return None;
+        }
+        if val.get("registered").and_then(|v| v.as_bool()) == Some(false) {
+            let detail = val
+                .get("detail")
+                .or_else(|| val.get("message"))
+                .or_else(|| val.get("reason"))
+                .or_else(|| val.get("error"))
+                .or_else(|| val.get("registration_status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("UNREGISTERED_KEY: backend reports registered=false");
+            return Some(detail.to_string());
+        }
+        for field in [
+            "registration_status",
+            "code",
+            "error",
+            "error_code",
+            "status",
+            "detail",
+            "message",
+        ] {
+            if let Some(s) = val.get(field).and_then(|v| v.as_str()) {
+                let upper = s.to_uppercase();
+                if upper.contains("UNREGISTERED_KEY")
+                    || upper.contains("UNREGISTERED")
+                    || upper.contains("NOT REGISTERED")
+                    || upper.contains("UNKNOWN MINER")
+                {
+                    return Some(s.to_string());
+                }
+            }
+        }
+        return None;
+    }
+    let upper = trimmed.to_uppercase();
+    if upper.contains("UNREGISTERED_KEY")
+        || upper.contains("NOT REGISTERED")
+        || upper.contains("UNKNOWN MINER")
+    {
+        return Some(trimmed.chars().take(200).collect());
+    }
+    None
+}
+
+/// R39: Check if an API error (from PoC PUT or installation registration)
+/// indicates that the backend does not recognize this miner key as registered.
+///
+/// HTTP 403 is treated as unregistered ONLY when the response body explicitly
+/// indicates an unregistered key (preserving stale-token 403 recovery and
+/// avoiding false positives on WAF/CDN HTML 403 pages). HTTP 404 ignores HTML
+/// CDN/proxy error pages.
+pub fn is_unregistered_key_error(err: &ApiError) -> Option<String> {
+    match err {
+        ApiError::HttpStatus(404, body) => {
+            if body.trim().starts_with('<') {
+                return None;
+            }
+            if let Some(reason) = body_indicates_unregistered_key(body) {
+                Some(format!("HTTP 404: {reason}"))
+            } else {
+                Some(err.to_string())
+            }
+        }
+        ApiError::HttpStatus(code, body) => {
+            body_indicates_unregistered_key(body).map(|reason| format!("HTTP {code}: {reason}"))
+        }
+        _ => None,
+    }
+}
+
+/// R39: Classify a PoC submission outcome (`Result<String, ApiError>`).
+/// Only a 2xx response without `registered: false` / `UNREGISTERED_KEY` is accepted.
+pub fn classify_poc_response(result: &Result<String, ApiError>) -> PocSubmitVerdict {
+    match result {
+        Ok(body) => {
+            if let Some(reason) = body_indicates_unregistered_key(body) {
+                PocSubmitVerdict {
+                    accepted: false,
+                    unregistered_key: true,
+                    unregistered_key_reason: Some(reason),
+                }
+            } else {
+                PocSubmitVerdict {
+                    accepted: true,
+                    unregistered_key: false,
+                    unregistered_key_reason: None,
+                }
+            }
+        }
+        Err(err) => {
+            if let Some(reason) = is_unregistered_key_error(err) {
+                PocSubmitVerdict {
+                    accepted: false,
+                    unregistered_key: true,
+                    unregistered_key_reason: Some(reason),
+                }
+            } else {
+                PocSubmitVerdict {
+                    accepted: false,
+                    unregistered_key: false,
+                    unregistered_key_reason: None,
+                }
+            }
+        }
+    }
+}
+
+/// R39: Append a PoC slot to the local cache ONLY when the backend accepted it.
+/// Returns `Ok(true)` if appended, `Ok(false)` if suppressed due to rejection/unregistered key.
+pub fn record_poc_slot_if_accepted(
+    cache: &crate::poc::cache::PocCache,
+    slot: &ApiPocSlot,
+    verdict: &PocSubmitVerdict,
+) -> anyhow::Result<bool> {
+    if !verdict.accepted {
+        return Ok(false);
+    }
+    cache.append(slot)?;
+    Ok(true)
+}
+
 /// Submit PoC data to hardwareapi
 #[allow(dead_code)] // Phase 3: async PoC submission
 pub async fn submit_poc(
@@ -577,3 +717,7 @@ mod health_concurrency_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "r39_unregistered_poc_tests.rs"]
+mod r39_unregistered_poc_tests;
