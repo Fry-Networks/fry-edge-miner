@@ -1,7 +1,9 @@
-import { ArrowRight, Check } from 'lucide-react'
+import { ArrowRight, Check, Info } from 'lucide-react'
 import Btn from '../components/primitives/Btn'
 import Lbl from '../components/primitives/Lbl'
 import { INTEGRATION_META } from '../lib/integrationMeta'
+import { INTEGRATIONS_DISCLOSURE } from '../lib/integrationsDisclosure'
+import { deriveRewardDisplay } from '../lib/rewardReadiness'
 import { useRewards } from '../hooks/useRewards'
 
 interface Step2Props {
@@ -12,10 +14,14 @@ interface Step2Props {
 export default function Step2Review({ onNext, onBack }: Step2Props) {
   const { rewards } = useRewards()
   const summary = rewards.summary
+  const display = deriveRewardDisplay(summary)
   const baseReward = summary ? summary.base_reward : 0
   const stakeMult = summary ? summary.stake_multiplier : 0.5
-  const est = summary ? (baseReward * stakeMult).toFixed(2) : '—'
-  const tokenName = summary ? summary.reward_token_name : '—'
+  const est = display.isMultiToken
+    ? display.estimatedSummary
+    : summary
+      ? `${(baseReward * stakeMult).toFixed(2)} ${summary.reward_token_name}`
+      : '—'
   const total = INTEGRATION_META.length
   return (
     <div
@@ -44,6 +50,31 @@ export default function Step2Review({ onNext, onBack }: Step2Props) {
           All {INTEGRATION_META.length} integrations are installed with FEM. You can enable or disable them after setup —
           keep at least one required integration running for the full base reward, and each optional
           one you enable adds a boost.
+        </div>
+      </div>
+
+      <div
+        data-testid="wizard-optional-disclosure"
+        style={{
+          background: 'var(--s2)',
+          border: '1px solid var(--b1)',
+          borderLeft: '3px solid var(--blu)',
+          borderRadius: 'var(--rad)',
+          padding: '11px 14px',
+          marginBottom: 16,
+          display: 'flex',
+          alignItems: 'flex-start',
+          gap: 10
+        }}
+      >
+        <Info size={14} color="var(--blu)" style={{ flexShrink: 0, marginTop: 2 }} />
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <div style={{ fontFamily: 'var(--fh)', fontWeight: 700, fontSize: 12, color: 'var(--txt)' }}>
+            {INTEGRATIONS_DISCLOSURE.title}
+          </div>
+          <div style={{ fontFamily: 'var(--fb)', fontSize: 12, color: 'var(--t1)', lineHeight: 1.5 }}>
+            {INTEGRATIONS_DISCLOSURE.body}
+          </div>
         </div>
       </div>
 
@@ -139,7 +170,7 @@ export default function Step2Review({ onNext, onBack }: Step2Props) {
       >
         <div>
           <Lbl sx={{ marginBottom: 3 }}>Est. daily reward at {total}/{total}</Lbl>
-          <span style={{ fontFamily: 'var(--fm)', fontSize: 20, color: 'var(--teal)' }}>~{est} {tokenName}</span>
+          <span style={{ fontFamily: 'var(--fm)', fontSize: display.isMultiToken ? 14 : 20, color: 'var(--teal)' }}>~{est}</span>
         </div>
         <div style={{ textAlign: 'right' }}>
           <Lbl sx={{ marginBottom: 3 }}>Proportion</Lbl>

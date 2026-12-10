@@ -1263,21 +1263,19 @@ fn main() {
                                 if let Some(br) = info.base_reward {
                                     poc_base_reward.store(br.to_bits(), Ordering::Relaxed);
                                 }
-                                // Build RewardConfig from version response
-                                if let (Some(amount), Some(asa_id), Some(name)) = (
-                                    info.reward_amount,
-                                    info.reward_token_asa_id.as_deref(),
-                                    info.reward_token_name.as_deref(),
-                                ) {
+                                // Build RewardConfig from version response (supports both
+                                // multi-token FRY 2.0 `reward_tokens` and legacy scalar fields).
+                                if let Some(reward_cfg) =
+                                    crate::commands::rewards::build_reward_config_from_version(&info)
+                                {
+                                    if info.base_reward.is_none() && reward_cfg.reward_amount > 0.0 {
+                                        poc_base_reward.store(
+                                            reward_cfg.reward_amount.to_bits(),
+                                            Ordering::Relaxed,
+                                        );
+                                    }
                                     if let Ok(mut cache) = poc_reward_config.write() {
-                                        *cache = Some(crate::api::types::RewardConfig {
-                                            key: "FEM".to_string(),
-                                            reward_amount: amount,
-                                            reward_token_asa_id: asa_id.to_string(),
-                                            reward_token_name: name.to_string(),
-                                            stake_token_asa_id: String::new(),
-                                            stake_token_name: String::new(),
-                                        });
+                                        *cache = Some(reward_cfg);
                                     }
                                 }
                                 // Cache stake_tiers from the same response —

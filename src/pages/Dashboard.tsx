@@ -1,4 +1,4 @@
-import { Activity, Coins, MessageCircle, Puzzle, type LucideIcon } from 'lucide-react'
+import { Activity, ArrowRight, Coins, Info, MessageCircle, Puzzle, type LucideIcon } from 'lucide-react'
 import Dot from '../components/primitives/Dot'
 import EmptyState from '../components/primitives/EmptyState'
 import Lbl from '../components/primitives/Lbl'
@@ -17,6 +17,7 @@ import { rewardBreakdown } from '../lib/rewardBreakdown'
 import { SDK_REPORT_LINE } from '../lib/support'
 import { sdkActiveLine, sdkCounts, splitByRewardRole, splitByTier, tierCounts } from '../lib/tierSplit'
 import { deriveRewardDisplay } from '../lib/rewardReadiness'
+import { INTEGRATIONS_DISCLOSURE } from '../lib/integrationsDisclosure'
 import { summarizeLegacyConsolidation } from '../lib/legacyConsolidation'
 import {
   derivePocConnectivityBanner,
@@ -54,6 +55,8 @@ interface DashboardProps {
   /** R40: Active FEM key + detected same-PC legacy keys for consolidation visibility. */
   minerKey?: string
   linkedLegacyKeys?: string[]
+  /** S5: Optional navigation callback so the integration summary note links straight to Integrations. */
+  onNavigateIntegrations?: () => void
 }
 
 /**
@@ -135,7 +138,14 @@ function MiniCard({
   )
 }
 
-export default function Dashboard({ intgs, system, showReportingBanner = true, minerKey, linkedLegacyKeys }: DashboardProps) {
+export default function Dashboard({
+  intgs,
+  system,
+  showReportingBanner = true,
+  minerKey,
+  linkedLegacyKeys,
+  onNavigateIntegrations
+}: DashboardProps) {
   const { rewards } = useRewards()
   const reporting = useReporting()
   const isUnregisteredKey = Boolean(
@@ -181,7 +191,17 @@ export default function Dashboard({ intgs, system, showReportingBanner = true, m
   // has warmed base_reward/stake data. Rendering those fields as if real
   // (1.0x multiplier, 0.00 base) misleads the user — show placeholders
   // instead until both readiness flags are true (see deriveRewardDisplay).
-  const { estimated, rewardToken, rewardAsa, baseReward, stakeMultiplierLabel } = deriveRewardDisplay(summary)
+  const {
+    estimated,
+    rewardToken,
+    rewardAsa,
+    baseReward,
+    stakeMultiplierLabel,
+    tokens,
+    isMultiToken,
+    estimatedSummary,
+    tokenNamesSummary
+  } = deriveRewardDisplay(summary)
   return (
     <div
       className="sc"
@@ -265,8 +285,66 @@ export default function Dashboard({ intgs, system, showReportingBanner = true, m
           sub2={sdkLine ?? undefined}
           accent="var(--teal)"
         />
-        <StatCard Icon={Coins} label="Daily Estimate" value={isUnregisteredKey ? '0.00' : estimated} sub={isUnregisteredKey ? 'UNREGISTERED KEY — NOT EARNING' : `${rewardToken} (ASA ${rewardAsa})`} accent={isUnregisteredKey ? 'var(--red)' : 'var(--amb)'} />
+        <StatCard
+          Icon={Coins}
+          label="Daily Estimate"
+          value={isUnregisteredKey ? '0.00' : estimated}
+          sub={
+            isUnregisteredKey
+              ? 'UNREGISTERED KEY — NOT EARNING'
+              : isMultiToken
+                ? tokenNamesSummary
+                : `${rewardToken} (ASA ${rewardAsa})`
+          }
+          sub2={!isUnregisteredKey && isMultiToken ? estimatedSummary : undefined}
+          accent={isUnregisteredKey ? 'var(--red)' : 'var(--amb)'}
+        />
         <StatCard Icon={Activity} label="PoC Score" value={isUnregisteredKey ? '0.000' : (slotHits / 144).toFixed(3)} sub={isUnregisteredKey ? '0 / 144 (unregistered key)' : `${slotHits} / 144 slot hits today`} accent="var(--red)" />
+      </div>
+
+      <div
+        data-testid="dashboard-optional-disclosure"
+        style={{
+          background: 'var(--s1)',
+          border: '1px solid var(--b0)',
+          borderLeft: '3px solid var(--blu)',
+          borderRadius: 'var(--rad)',
+          padding: '10px 14px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+          flexWrap: 'wrap'
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, flex: 1, minWidth: 220 }}>
+          <Info size={13} color="var(--blu)" style={{ flexShrink: 0, marginTop: 2 }} />
+          <span style={{ fontFamily: 'var(--fb)', fontSize: 11, color: 'var(--t1)', lineHeight: 1.5 }}>
+            {INTEGRATIONS_DISCLOSURE.shortNote}
+          </span>
+        </div>
+        {onNavigateIntegrations && (
+          <button
+            type="button"
+            onClick={onNavigateIntegrations}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              background: 'none',
+              border: 'none',
+              padding: 0,
+              cursor: 'pointer',
+              fontFamily: 'var(--fb)',
+              fontSize: 11,
+              fontWeight: 600,
+              color: 'var(--teal)',
+              flexShrink: 0
+            }}
+          >
+            Manage in Integrations <ArrowRight size={11} />
+          </button>
+        )}
       </div>
 
       {intgs.length === 0 ? (
@@ -434,8 +512,38 @@ export default function Dashboard({ intgs, system, showReportingBanner = true, m
             </div>
           </div>
           <Divider sx={{ marginBottom: 10 }} />
+          {isMultiToken && (
+            <div
+              data-testid="dashboard-multi-token-breakdown"
+              style={{
+                background: 'var(--s0)',
+                border: '1px solid var(--b0)',
+                borderRadius: 'var(--radsm)',
+                padding: '8px 10px',
+                marginBottom: 10,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 5
+              }}
+            >
+              <div style={{ fontFamily: 'var(--fh)', fontWeight: 600, fontSize: 10, color: 'var(--t2)', letterSpacing: '.04em', textTransform: 'uppercase' }}>
+                Simultaneous tokens ({tokens.length})
+              </div>
+              {tokens.map((t) => (
+                <div key={`${t.name}-${t.asaId}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8 }}>
+                  <span style={{ fontFamily: 'var(--fb)', fontSize: 11, color: 'var(--t1)' }}>
+                    <strong style={{ color: 'var(--txt)' }}>{t.name}</strong>
+                    {t.asaId ? <span style={{ fontFamily: 'var(--fm)', fontSize: 10, color: 'var(--t2)' }}> · ASA {t.asaId}</span> : null}
+                  </span>
+                  <span style={{ fontFamily: 'var(--fm)', fontSize: 11, color: 'var(--teal)', whiteSpace: 'nowrap' }}>
+                    {t.estimatedDaily} {t.name}/day
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
           {[
-            ['Base reward', baseReward === '—' ? '—' : `${baseReward} ${rewardToken}`, 'var(--txt)'],
+            ['Base reward', baseReward === '—' ? '—' : isMultiToken ? tokens.map((t) => `${t.baseAmount} ${t.name}`).join(' + ') : `${baseReward} ${rewardToken}`, 'var(--txt)'],
             ['Staking mult', stakeMultiplierLabel, 'var(--teal)'],
             ['Required proportion', `${requiredPct}%`, 'var(--txt)'],
             [

@@ -2,7 +2,7 @@ import { Coins, Shield, TrendingUp } from 'lucide-react'
 import Lbl from '../components/primitives/Lbl'
 import StatCard from '../components/StatCard'
 import Tag from '../components/primitives/Tag'
-import { formatRewardWithToken } from '../lib/formatReward'
+import { formatRewardTokens, formatRewardWithToken } from '../lib/formatReward'
 import { GATES } from '../lib/integrationMeta'
 import { useRewards, type HourlyGates } from '../hooks/useRewards'
 import { deriveRewardDisplay, stakeSubtitle } from '../lib/rewardReadiness'
@@ -12,7 +12,17 @@ export default function Rewards() {
   const { rows, hourlyGates, summary } = rewards
   // Cold-cache guard (mirrors Dashboard.tsx): don't show a placeholder
   // base_reward/stake_multiplier as if it were confirmed data.
-  const { estimated, rewardToken, baseReward: fullDayEst, stakeMultiplierLabel, stakeLabel } = deriveRewardDisplay(summary)
+  const {
+    estimated,
+    rewardToken,
+    baseReward: fullDayEst,
+    stakeMultiplierLabel,
+    stakeLabel,
+    tokens,
+    isMultiToken,
+    estimatedSummary,
+    tokenNamesSummary
+  } = deriveRewardDisplay(summary)
   const totalEarned = rows.reduce((sum, r) => sum + r.reward, 0).toFixed(2)
   // B22 D3: "Full Day Est." is base_reward — no multipliers — so its caption
   // must say that, not "at full proportion" (which reads as if the stake
@@ -34,17 +44,62 @@ export default function Rewards() {
       }}
     >
       <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-        <StatCard Icon={Coins} label="Total Earned" value={totalEarned} sub={`${rewardToken} lifetime`} accent="var(--teal)" />
+        <StatCard Icon={Coins} label="Total Earned" value={totalEarned} sub={`${isMultiToken ? tokenNamesSummary : rewardToken} lifetime`} accent="var(--teal)" />
         <StatCard
           Icon={TrendingUp}
           label="Full Day Est."
           value={fullDayEst}
-          sub={fullDayEst === '—' ? '—' : `${rewardToken} base, before the ${stakeMultiplierLabel} stake multiplier`}
-          sub2={estimated === '—' ? undefined : `Now: ${estimated} ${rewardToken}/day${integrationPct === null ? '' : ` at ${integrationPct}% of full`}`}
+          sub={fullDayEst === '—' ? '—' : `${isMultiToken ? tokenNamesSummary : rewardToken} base, before the ${stakeMultiplierLabel} stake multiplier`}
+          sub2={estimated === '—' ? undefined : `Now: ${isMultiToken ? estimatedSummary : `${estimated} ${rewardToken}`}/day${integrationPct === null ? '' : ` at ${integrationPct}% of full`}`}
           accent="var(--amb)"
         />
         <StatCard Icon={Shield} label="Staking Tier" value={stakeMultiplierLabel} sub={stakeSubtitle(stakeLabel)} accent="var(--red)" />
       </div>
+
+      {isMultiToken && (
+        <div
+          data-testid="rewards-multi-token-panel"
+          style={{
+            background: 'var(--s1)',
+            border: '1px solid var(--b0)',
+            borderRadius: 'var(--rad)',
+            padding: '12px 16px'
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+            <div style={{ fontFamily: 'var(--fh)', fontWeight: 700, fontSize: 12, color: 'var(--txt)' }}>
+              Simultaneous Multi-Token Rewards
+            </div>
+            <Tag v="info">{tokens.length} tokens active</Tag>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: 10 }}>
+            {tokens.map((t) => (
+              <div
+                key={`${t.name}-${t.asaId}`}
+                style={{
+                  background: 'var(--s0)',
+                  border: '1px solid var(--b0)',
+                  borderRadius: 'var(--radsm)',
+                  padding: '10px 12px'
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 6, marginBottom: 4 }}>
+                  <span style={{ fontFamily: 'var(--fh)', fontWeight: 700, fontSize: 13, color: 'var(--teal)' }}>{t.name}</span>
+                  {t.asaId && (
+                    <span style={{ fontFamily: 'var(--fm)', fontSize: 10, color: 'var(--t2)' }}>ASA {t.asaId}</span>
+                  )}
+                </div>
+                <div style={{ fontFamily: 'var(--fm)', fontSize: 15, fontWeight: 500, color: 'var(--txt)' }}>
+                  {t.estimatedDaily} {t.name}/day
+                </div>
+                <div style={{ fontFamily: 'var(--fb)', fontSize: 10, color: 'var(--t2)', marginTop: 2 }}>
+                  Base: {t.baseAmount} {t.name}/day
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div
         style={{
@@ -97,7 +152,11 @@ export default function Rewards() {
                     fontWeight: r.reward > 0 ? 500 : 400
                   }}
                 >
-                  {r.reward > 0 ? formatRewardWithToken(r.reward, rewardToken) : '—'}
+                  {r.reward > 0
+                    ? r.rewardTokens && r.rewardTokens.length > 1
+                      ? formatRewardTokens(r.rewardTokens)
+                      : formatRewardWithToken(r.reward, rewardToken)
+                    : '—'}
                 </td>
                 <td
                   style={{

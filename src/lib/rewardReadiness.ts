@@ -2,6 +2,13 @@ import type { RewardSummary } from './types'
 
 const DASH = '—'
 
+/** Canonical FRY 2.0 simultaneous reward tokens and Algorand ASA IDs. */
+export const FRY2_SIMULTANEOUS_TOKENS = [
+  { name: 'fNODE', asa_id: '2485202024' },
+  { name: 'fVPN', asa_id: '2485198745' },
+  { name: 'tFRY', asa_id: '2681521901' },
+] as const
+
 /**
  * 1.25 -> "1.25", 1.0 -> "1.0", 3.0 -> "3.0", 1.5 -> "1.5". `toFixed(1)`
  * rounded a real 1.25x staking tier down to a displayed "1.3x" — the label no
@@ -27,6 +34,15 @@ export function isSummaryReady(summary: RewardSummary | null | undefined): boole
   return !!summary && summary.config_ready && summary.stake_data_ready
 }
 
+export interface RewardTokenDisplay {
+  name: string
+  asaId: string
+  baseAmount: string
+  estimatedDaily: string
+  baseAmountNum: number
+  estimatedDailyNum: number
+}
+
 export interface RewardDisplay {
   estimated: string
   rewardToken: string
@@ -34,6 +50,76 @@ export interface RewardDisplay {
   baseReward: string
   stakeMultiplierLabel: string
   stakeLabel: string
+  tokens: RewardTokenDisplay[]
+  isMultiToken: boolean
+  estimatedSummary: string
+  baseSummary: string
+  tokenNamesSummary: string
+  tokenAsaSummary: string
+}
+
+function effectiveMultiplier(summary: RewardSummary): number {
+  if (summary.integration_multiplier !== undefined && Number.isFinite(summary.integration_multiplier)) {
+    return summary.integration_multiplier * summary.stake_multiplier
+  }
+  if (summary.base_reward > 0 && Number.isFinite(summary.estimated_daily)) {
+    return summary.estimated_daily / summary.base_reward
+  }
+  const integ =
+    summary.required_component !== undefined || summary.boost !== undefined
+      ? (summary.required_component ?? 0) + (summary.boost ?? 0)
+      : summary.proportion
+  return integ * summary.stake_multiplier
+}
+
+/**
+ * Normalize either a multi-token `reward_tokens` array (FRY 2.0 simultaneous
+ * fNODE / fVPN / tFRY mining) or backward-compatible scalar reward fields into
+ * a per-token display list. Returns `[]` while the summary is cold/not ready.
+ */
+export function resolveRewardTokens(summary: RewardSummary | null | undefined): RewardTokenDisplay[] {
+  if (!isSummaryReady(summary) || !summary) return []
+
+  const rawTokens = Array.isArray(summary.reward_tokens)
+    ? summary.reward_tokens.filter((t) => Boolean(t && t.name?.trim() && t.name.trim() !== DASH))
+    : []
+
+  if (rawTokens.length > 0) {
+    const mult = effectiveMultiplier(summary)
+    return rawTokens.map((t) => {
+      const name = t.name.trim()
+      const asaId = t.asa_id?.trim() ?? ''
+      const baseAmountNum = Number.isFinite(t.amount) ? t.amount : 0
+      const estimatedDailyNum =
+        t.estimated_daily !== undefined && Number.isFinite(t.estimated_daily)
+          ? t.estimated_daily
+          : baseAmountNum * mult
+      return {
+        name,
+        asaId,
+        baseAmount: baseAmountNum.toFixed(2),
+        estimatedDaily: estimatedDailyNum.toFixed(2),
+        baseAmountNum,
+        estimatedDailyNum,
+      }
+    })
+  }
+
+  const scalarName = summary.reward_token_name?.trim()
+  if (!scalarName || scalarName === DASH) return []
+
+  const baseAmountNum = Number.isFinite(summary.base_reward) ? summary.base_reward : 0
+  const estimatedDailyNum = Number.isFinite(summary.estimated_daily) ? summary.estimated_daily : 0
+  return [
+    {
+      name: scalarName,
+      asaId: summary.reward_token_asa_id?.trim() ?? '',
+      baseAmount: baseAmountNum.toFixed(2),
+      estimatedDaily: estimatedDailyNum.toFixed(2),
+      baseAmountNum,
+      estimatedDailyNum,
+    },
+  ]
 }
 
 /**
@@ -50,16 +136,56 @@ export function deriveRewardDisplay(summary: RewardSummary | null | undefined): 
       rewardAsa: DASH,
       baseReward: DASH,
       stakeMultiplierLabel: DASH,
-      stakeLabel: DASH
+      stakeLabel: DASH,
+      tokens: [],
+      isMultiToken: false,
+      estimatedSummary: DASH,
+      baseSummary: DASH,
+      tokenNamesSummary: DASH,
+      tokenAsaSummary: DASH,
     }
   }
+
+  const tokens = resolveRewardTokens(summary)
+  const isMultiToken = tokens.length > 1
+  const primary = tokens[0]
+
+  const scalarNameValid = Boolean(summary.reward_token_name?.trim() && summary.reward_token_name.trim() !== DASH)
+  const rewardToken = scalarNameValid ? summary.reward_token_name : (primary?.name ?? summary.reward_token_name)
+  const rewardAsa = summary.reward_token_asa_id?.trim() ? summary.reward_token_asa_id : (primary?.asaId ?? '')
+  const usePrimaryAmounts = Boolean(primary && summary.base_reward === 0 && primary.baseAmountNum > 0)
+  const baseReward = usePrimaryAmounts && primary ? primary.baseAmount : summary.base_reward.toFixed(2)
+  const estimated = usePrimaryAmounts && primary ? primary.estimatedDaily : summary.estimated_daily.toFixed(2)
+
+  const estimatedSummary =
+    tokens.length > 0
+      ? tokens.map((t) => `${t.estimatedDaily} ${t.name}`).join(' + ')
+      : `${estimated} ${rewardToken}`
+  const baseSummary =
+    tokens.length > 0
+      ? tokens.map((t) => `${t.baseAmount} ${t.name}`).join(' + ')
+      : `${baseReward} ${rewardToken}`
+  const tokenNamesSummary = tokens.length > 0 ? tokens.map((t) => t.name).join(' · ') : rewardToken
+  const tokenAsaSummary =
+    tokens.length > 0
+      ? tokens.map((t) => (t.asaId ? `${t.name} (ASA ${t.asaId})` : t.name)).join(' · ')
+      : rewardAsa
+        ? `${rewardToken} (ASA ${rewardAsa})`
+        : rewardToken
+
   return {
-    estimated: summary.estimated_daily.toFixed(2),
-    rewardToken: summary.reward_token_name,
-    rewardAsa: summary.reward_token_asa_id,
-    baseReward: summary.base_reward.toFixed(2),
+    estimated,
+    rewardToken,
+    rewardAsa,
+    baseReward,
     stakeMultiplierLabel: `${formatMultiplier(summary.stake_multiplier)}×`,
-    stakeLabel: summary.stake_label
+    stakeLabel: summary.stake_label,
+    tokens,
+    isMultiToken,
+    estimatedSummary,
+    baseSummary,
+    tokenNamesSummary,
+    tokenAsaSummary,
   }
 }
 

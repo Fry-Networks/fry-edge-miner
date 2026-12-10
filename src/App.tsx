@@ -383,7 +383,16 @@ function AppShell({ deviceName, minerKey, linkedLegacyKeys, deregister, deviceEr
           />
         )}
         <div style={{ flex: 1, overflow: 'hidden' }}>
-          {page === 'dashboard' && <Dashboard intgs={integrations} system={system} showReportingBanner={false} minerKey={minerKey} linkedLegacyKeys={linkedLegacyKeys} />}
+          {page === 'dashboard' && (
+            <Dashboard
+              intgs={integrations}
+              system={system}
+              showReportingBanner={false}
+              minerKey={minerKey}
+              linkedLegacyKeys={linkedLegacyKeys}
+              onNavigateIntegrations={() => setPage('integrations')}
+            />
+          )}
           {page === 'integrations' &&
             (integrations.length === 0 && error ? (
               <IntegrationsErrorCard error={error} onRetry={refetch} />

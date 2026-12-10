@@ -63,6 +63,14 @@ export type LifecycleState =
   | 'Stopping'
   | 'Updating'
 
+export interface RewardToken {
+  name: string
+  asa_id: string
+  amount: number
+  /** Optional per-token daily estimate scaled by integration × stake multipliers. */
+  estimated_daily?: number
+}
+
 export interface RewardSummary {
   active_count: number
   total_count: number
@@ -72,6 +80,8 @@ export interface RewardSummary {
   reward_amount: number
   reward_token_asa_id: string
   reward_token_name: string
+  /** Optional multi-token breakdown for FRY 2.0 simultaneous mining (fNODE, fVPN, tFRY). */
+  reward_tokens?: RewardToken[]
   stake_token_asa_id: string
   stake_token_name: string
   stake_multiplier: number
@@ -154,6 +164,7 @@ export interface UpdateInfo {
 export interface RewardRow {
   date: string
   reward: number
+  rewardTokens?: RewardToken[]
   slots: number
   factor: number
   status: 'paid' | 'none'

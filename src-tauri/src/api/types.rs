@@ -1,6 +1,37 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+// --- Reward Token (FRY 2.0 simultaneous multi-token mining) ---
+
+fn deserialize_asa_id<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrInt {
+        Str(String),
+        U64(u64),
+        I64(i64),
+    }
+
+    match Option::<StringOrInt>::deserialize(deserializer)? {
+        Some(StringOrInt::Str(s)) => Ok(s),
+        Some(StringOrInt::U64(n)) => Ok(n.to_string()),
+        Some(StringOrInt::I64(n)) => Ok(n.to_string()),
+        None => Ok(String::new()),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RewardToken {
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_asa_id")]
+    pub asa_id: String,
+    #[serde(default)]
+    pub amount: f64,
+}
+
 // --- Version ---
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,6 +49,9 @@ pub struct VersionInfo {
     pub reward_token_asa_id: Option<String>,
     #[serde(default)]
     pub reward_token_name: Option<String>,
+    /// Optional multi-token reward list for FRY 2.0 simultaneous mining (fNODE, fVPN, tFRY).
+    #[serde(default)]
+    pub reward_tokens: Option<Vec<RewardToken>>,
     #[serde(default)]
     pub stake_tiers: Option<HashMap<String, StakeTier>>,
 }
@@ -221,6 +255,8 @@ pub struct RewardConfig {
     pub reward_token_asa_id: String,
     #[serde(default)]
     pub reward_token_name: String,
+    #[serde(default)]
+    pub reward_tokens: Vec<RewardToken>,
     #[serde(default)]
     pub stake_token_asa_id: String,
     #[serde(default)]

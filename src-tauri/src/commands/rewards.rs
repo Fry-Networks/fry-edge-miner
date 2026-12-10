@@ -10,6 +10,14 @@ const DEFAULT_STAKE_TOKEN_ASA_ID: &str = "";
 const DEFAULT_STAKE_TOKEN_NAME: &str = "\u{2014}";
 const SLOTS_PER_DAY: u32 = 144;
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RewardTokenSummary {
+    pub name: String,
+    pub asa_id: String,
+    pub amount: f64,
+    pub estimated_daily: f64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct RewardSummary {
     pub active_count: u32,
@@ -20,6 +28,7 @@ pub struct RewardSummary {
     pub reward_amount: f64,
     pub reward_token_asa_id: String,
     pub reward_token_name: String,
+    pub reward_tokens: Vec<RewardTokenSummary>,
     pub stake_token_asa_id: String,
     pub stake_token_name: String,
     pub stake_multiplier: f64,
@@ -69,9 +78,126 @@ fn readiness(
     (config_ready, stake_data_ready)
 }
 
+/// Build a backward-compatible `RewardConfig` from `/versions/FEM` that supports
+/// both FRY 2.0 multi-token `reward_tokens` arrays (`fNODE`, `fVPN`, `tFRY`) and
+/// legacy scalar `reward_amount` / `reward_token_asa_id` / `reward_token_name`.
+pub(crate) fn build_reward_config_from_version(
+    info: &crate::api::types::VersionInfo,
+) -> Option<crate::api::types::RewardConfig> {
+    let valid_tokens: Vec<crate::api::types::RewardToken> = info
+        .reward_tokens
+        .as_ref()
+        .map(|list| {
+            list.iter()
+                .filter(|t| !t.name.trim().is_empty() && t.name.trim() != DEFAULT_REWARD_TOKEN_NAME)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if !valid_tokens.is_empty() {
+        let primary = &valid_tokens[0];
+        let reward_amount = info
+            .reward_amount
+            .or(info.base_reward)
+            .unwrap_or(primary.amount);
+        let reward_token_asa_id = info
+            .reward_token_asa_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| primary.asa_id.clone());
+        let reward_token_name = info
+            .reward_token_name
+            .clone()
+            .filter(|s| !s.trim().is_empty() && s.trim() != DEFAULT_REWARD_TOKEN_NAME)
+            .unwrap_or_else(|| primary.name.clone());
+        return Some(crate::api::types::RewardConfig {
+            key: "FEM".to_string(),
+            reward_amount,
+            reward_token_asa_id,
+            reward_token_name,
+            reward_tokens: valid_tokens,
+            stake_token_asa_id: String::new(),
+            stake_token_name: String::new(),
+        });
+    }
+
+    if let (Some(amount), Some(asa_id), Some(name)) = (
+        info.reward_amount,
+        info.reward_token_asa_id.as_deref(),
+        info.reward_token_name.as_deref(),
+    ) {
+        return Some(crate::api::types::RewardConfig {
+            key: "FEM".to_string(),
+            reward_amount: amount,
+            reward_token_asa_id: asa_id.to_string(),
+            reward_token_name: name.to_string(),
+            reward_tokens: vec![crate::api::types::RewardToken {
+                name: name.to_string(),
+                asa_id: asa_id.to_string(),
+                amount,
+            }],
+            stake_token_asa_id: String::new(),
+            stake_token_name: String::new(),
+        });
+    }
+
+    None
+}
+
+/// Resolve per-token summaries from either `RewardConfig.reward_tokens` (multi-token)
+/// or scalar fields (backward-compatible single-token fallback).
+pub(crate) fn resolve_reward_tokens(
+    config: Option<&crate::api::types::RewardConfig>,
+    base_reward: f64,
+    integration_multiplier: f64,
+    stake_multiplier: f64,
+) -> Vec<RewardTokenSummary> {
+    let mult = integration_multiplier * stake_multiplier;
+    let Some(cfg) = config else {
+        return Vec::new();
+    };
+
+    let valid_multi: Vec<&crate::api::types::RewardToken> = cfg
+        .reward_tokens
+        .iter()
+        .filter(|t| !t.name.trim().is_empty() && t.name.trim() != DEFAULT_REWARD_TOKEN_NAME)
+        .collect();
+
+    if !valid_multi.is_empty() {
+        return valid_multi
+            .into_iter()
+            .map(|t| RewardTokenSummary {
+                name: t.name.trim().to_string(),
+                asa_id: t.asa_id.trim().to_string(),
+                amount: t.amount,
+                estimated_daily: t.amount * mult,
+            })
+            .collect();
+    }
+
+    let scalar_name = cfg.reward_token_name.trim();
+    if scalar_name.is_empty() || scalar_name == DEFAULT_REWARD_TOKEN_NAME {
+        return Vec::new();
+    }
+
+    let amount = if cfg.reward_amount > 0.0 {
+        cfg.reward_amount
+    } else {
+        base_reward
+    };
+    vec![RewardTokenSummary {
+        name: scalar_name.to_string(),
+        asa_id: cfg.reward_token_asa_id.trim().to_string(),
+        amount,
+        estimated_daily: amount * mult,
+    }]
+}
+
 #[cfg(test)]
 mod readiness_tests {
-    use super::readiness;
+    use super::{build_reward_config_from_version, readiness, resolve_reward_tokens};
+    use crate::api::types::{RewardToken, VersionInfo};
 
     #[test]
     fn cold_cache_registered_device_is_not_ready() {
@@ -97,6 +223,57 @@ mod readiness_tests {
         // tick already cached a real number — don't regress to a placeholder.
         let (config_ready, _) = readiness(false, 2.75, false, true);
         assert!(config_ready);
+    }
+
+    #[test]
+    fn multi_token_version_info_builds_and_scales_three_fry2_tokens() {
+        let json = r#"{
+            "software_version_needed": "0.4.46",
+            "poc_version_needed": "2.0.0",
+            "reward_tokens": [
+                {"name": "fNODE", "asa_id": "2485202024", "amount": 14.88},
+                {"name": "fVPN", "asa_id": 2485198745, "amount": 10.0},
+                {"name": "tFRY", "asa_id": "2681521901", "amount": 25.0}
+            ]
+        }"#;
+        let info: VersionInfo = serde_json::from_str(json).expect("VersionInfo parses");
+        let cfg = build_reward_config_from_version(&info).expect("RewardConfig built");
+        assert_eq!(cfg.reward_token_name, "fNODE");
+        assert_eq!(cfg.reward_token_asa_id, "2485202024");
+        assert_eq!(cfg.reward_tokens.len(), 3);
+        assert_eq!(
+            cfg.reward_tokens[1],
+            RewardToken {
+                name: "fVPN".to_string(),
+                asa_id: "2485198745".to_string(),
+                amount: 10.0,
+            }
+        );
+
+        let summaries = resolve_reward_tokens(Some(&cfg), cfg.reward_amount, 1.25, 3.0);
+        assert_eq!(summaries.len(), 3);
+        assert_eq!(summaries[0].name, "fNODE");
+        assert!((summaries[0].estimated_daily - 55.80).abs() < 1e-9);
+        assert_eq!(summaries[1].name, "fVPN");
+        assert!((summaries[1].estimated_daily - 37.50).abs() < 1e-9);
+        assert_eq!(summaries[2].name, "tFRY");
+        assert!((summaries[2].estimated_daily - 93.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn legacy_scalar_version_info_remains_backward_compatible() {
+        let json = r#"{
+            "reward_amount": 14.88,
+            "reward_token_asa_id": "2485202024",
+            "reward_token_name": "fNODE"
+        }"#;
+        let info: VersionInfo = serde_json::from_str(json).expect("legacy VersionInfo parses");
+        let cfg = build_reward_config_from_version(&info).expect("legacy RewardConfig built");
+        assert_eq!(cfg.reward_token_name, "fNODE");
+        assert_eq!(cfg.reward_tokens.len(), 1);
+        let summaries = resolve_reward_tokens(Some(&cfg), cfg.reward_amount, 1.0, 2.0);
+        assert_eq!(summaries.len(), 1);
+        assert!((summaries[0].estimated_daily - 29.76).abs() < 1e-9);
     }
 }
 
@@ -229,6 +406,13 @@ pub async fn get_reward_summary(
         }
     };
 
+    let reward_tokens = resolve_reward_tokens(
+        config.as_ref(),
+        base_reward,
+        integration_multiplier,
+        stake_multiplier,
+    );
+
     Ok(RewardSummary {
         active_count: counts.required + counts.partner + counts.community,
         total_count: registry.total_count(),
@@ -238,6 +422,7 @@ pub async fn get_reward_summary(
         reward_amount,
         reward_token_asa_id,
         reward_token_name,
+        reward_tokens,
         stake_token_asa_id,
         stake_token_name,
         stake_multiplier,

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Bug, ExternalLink, HardDrive, Info, Key, Monitor, Shield, Wallet } from 'lucide-react'
+import { Bug, ExternalLink, HardDrive, Info, Key, Monitor, Puzzle, Shield, Wallet } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import Btn from '../components/primitives/Btn'
 import CopyField from '../components/primitives/CopyField'
@@ -23,6 +23,7 @@ import {
   type StorageLocation,
 } from '../lib/storageLocation'
 import { deriveRewardDisplay } from '../lib/rewardReadiness'
+import { INTEGRATIONS_DISCLOSURE } from '../lib/integrationsDisclosure'
 import {
   DEREGISTER_CONFIRM,
   DEREGISTER_FORCE_CONFIRM,
@@ -576,6 +577,29 @@ export default function SettingsPage({ deviceName = 'FEM Device', deregister }: 
           Windows username are removed before anything is written, so these files are safe to
           send. Off by default; nothing is written until you turn it on. Logs older than 7 days
           are deleted automatically.
+        </div>
+      </SettingSection>
+
+      <SettingSection Icon={Puzzle} ico="var(--teal)" label="Optional Integrations">
+        <div
+          data-testid="settings-optional-disclosure"
+          style={{
+            background: 'var(--s2)',
+            border: '1px solid var(--b1)',
+            borderLeft: '3px solid var(--blu)',
+            borderRadius: 'var(--radsm)',
+            padding: '11px 14px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 5
+          }}
+        >
+          <div style={{ fontFamily: 'var(--fh)', fontWeight: 700, fontSize: 12, color: 'var(--txt)' }}>
+            {INTEGRATIONS_DISCLOSURE.title}
+          </div>
+          <div style={{ fontFamily: 'var(--fb)', fontSize: 12, color: 'var(--t1)', lineHeight: 1.55 }}>
+            {INTEGRATIONS_DISCLOSURE.body}
+          </div>
         </div>
       </SettingSection>
 

@@ -25,3 +25,37 @@ export function formatReward(value: number, maxDecimals: number = MAX_DECIMALS):
 export function formatRewardWithToken(value: number, token: string): string {
   return `${formatReward(value)} ${token}`
 }
+
+export interface FormattableRewardToken {
+  name: string
+  asa_id?: string
+  amount: number
+}
+
+export interface FormatRewardTokensOptions {
+  includeAsa?: boolean
+  separator?: string
+  maxDecimals?: number
+  includeZero?: boolean
+}
+
+/**
+ * Format a simultaneous multi-token reward breakdown (e.g. FRY 2.0 fNODE + fVPN + tFRY)
+ * using `formatReward` precision, returning `'—'` when no valid tokens are present.
+ */
+export function formatRewardTokens(
+  tokens: ReadonlyArray<FormattableRewardToken> | null | undefined,
+  options: FormatRewardTokensOptions = {},
+): string {
+  if (!tokens || tokens.length === 0) return '—'
+  const { includeAsa = false, separator = ' + ', maxDecimals = MAX_DECIMALS, includeZero = true } = options
+  const parts: string[] = []
+  for (const token of tokens) {
+    const name = token.name?.trim()
+    if (!name || name === '—') continue
+    if (!includeZero && !(Number.isFinite(token.amount) && token.amount > 0)) continue
+    const asa = includeAsa && token.asa_id?.trim() ? ` (ASA ${token.asa_id.trim()})` : ''
+    parts.push(`${formatReward(token.amount, maxDecimals)} ${name}${asa}`)
+  }
+  return parts.length > 0 ? parts.join(separator) : '—'
+}
