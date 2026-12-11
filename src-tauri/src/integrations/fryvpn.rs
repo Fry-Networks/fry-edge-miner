@@ -3,7 +3,7 @@ use crate::config::store::ConfigStore;
 use anyhow::Result;
 use async_trait::async_trait;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{info, warn};
@@ -20,6 +20,40 @@ const FRYNODE_API_PORT: u16 = 8088;
 const FRYNODE_API_PORT_FALLBACK_MAX: u16 = 8120;
 static ACTIVE_API_PORT: AtomicU16 = AtomicU16::new(FRYNODE_API_PORT);
 const FRYNODE_VERSION: &str = "0.1.0";
+
+/// R7: Production off-chain no-ALGO mining mode.
+///
+/// Defaults to `false` for unit/scenario tests that construct `FryVpnIntegration`
+/// directly so all Gate 1 legacy tests run unchanged; `main.rs` enables it on
+/// startup via `set_offchain_no_algo_mode(production_offchain_no_algo_default())`
+/// unless `FEM_LEGACY_ONCHAIN_DVPN_GATE=1` is explicitly set.
+static OFFCHAIN_NO_ALGO_MODE: AtomicBool = AtomicBool::new(false);
+
+/// PURE (R7): production default is `true` (zero ALGO required to mine) unless
+/// an operator explicitly opts into the legacy on-chain dVPN funding gate via
+/// `FEM_LEGACY_ONCHAIN_DVPN_GATE=1` or `true`.
+pub(crate) fn production_offchain_no_algo_default_from(raw: Option<&str>) -> bool {
+    !raw.map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+pub(crate) fn production_offchain_no_algo_default() -> bool {
+    let raw = std::env::var("FEM_LEGACY_ONCHAIN_DVPN_GATE").ok();
+    production_offchain_no_algo_default_from(raw.as_deref())
+}
+
+pub(crate) fn set_offchain_no_algo_mode(enabled: bool) {
+    OFFCHAIN_NO_ALGO_MODE.store(enabled, Ordering::SeqCst);
+    if enabled {
+        *PARKED_FUNDING_REASON.lock().unwrap() = None;
+        *AWAITING_REGISTRY_READ.lock().unwrap() = false;
+        WALLET_WATCH.lock().unwrap().heartbeat_shortfall = None;
+    }
+}
+
+pub(crate) fn is_offchain_no_algo_mode() -> bool {
+    OFFCHAIN_NO_ALGO_MODE.load(Ordering::SeqCst)
+}
 
 pub(crate) fn active_api_port() -> u16 {
     ACTIVE_API_PORT.load(Ordering::Relaxed)
@@ -254,6 +288,15 @@ pub(crate) fn node_identity_dir(default_partners: &std::path::Path) -> PathBuf {
     default_partners.join("fryvpn").join("node-identity")
 }
 
+/// R7: dedicated off-chain identity directory so previously funded on-chain
+/// `node-identity/account.txt` files are never loaded or spent by `frynode`
+/// when running in production off-chain no-ALGO mode.
+pub(crate) fn offchain_node_identity_dir(default_partners: &std::path::Path) -> PathBuf {
+    default_partners
+        .join("fryvpn")
+        .join("node-identity-offchain")
+}
+
 /// The identity files frynode keeps. `account.txt` may hold user funds.
 const IDENTITY_FILES: [&str; 3] = ["account.txt", "wg.key", "wg.pub"];
 
@@ -370,7 +413,7 @@ async fn probe_health_once(port: u16) -> HealthStatus {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
 
-                    if is_healthy && is_registered {
+                    if is_healthy && (is_registered || is_offchain_no_algo_mode()) {
                         HealthStatus::Healthy
                     } else if !is_healthy {
                         HealthStatus::Unhealthy("dVPN health check: status != healthy".to_string())
@@ -428,6 +471,9 @@ async fn refresh_funding_notice() {
 /// health is frynode's own, exactly as on 0.4.33, so the PoC health map and
 /// the reward scalars built from it never see the balance.
 pub(crate) fn funding_notice() -> Option<String> {
+    if is_offchain_no_algo_mode() {
+        return None;
+    }
     WALLET_WATCH.lock().unwrap().heartbeat_shortfall.clone()
 }
 
@@ -653,12 +699,52 @@ pub(crate) fn clear_rule_park_if_admitted() {
     WALLET_WATCH.lock().unwrap().skip = 0;
 }
 
+/// R9: whether fryDVPN is currently parked waiting for its Windows Firewall rule.
+#[cfg(test)]
+pub(crate) fn is_rule_parked() -> bool {
+    PARKED_RULE_REASON.lock().unwrap().is_some()
+}
+
+/// R9 test helper: park the firewall rule directly without invoking elevation.
+#[cfg(test)]
+pub(crate) fn park_rule_for_r9_test() {
+    *PARKED_RULE_REASON.lock().unwrap() = Some(firewall_setup_reason(None));
+}
+
+/// R9: check whether the currently installed frynode binary's Windows Firewall
+/// rules are admitted (including external manual PowerShell rule creation).
+#[cfg(target_os = "windows")]
+pub(crate) fn is_current_frynode_rule_admitted() -> bool {
+    let Ok(binary) = FryVpnIntegration::binary_path() else {
+        return false;
+    };
+    frynode_rule_verdict(&binary) == super::firewall::RuleVerdict::Admitted
+}
+
+/// R9 (H2): update `PARKED_RULE_REASON` only when `HARDENING_EPOCH` has not
+/// advanced while a firewall probe was in flight. Prevents a stale pre-Retry
+/// probe from re-poisoning `PARKED_RULE_REASON` after hardening just cleared.
+pub(crate) fn park_rule_if_epoch_unchanged(
+    epoch_before: u64,
+    epoch_after: u64,
+    line: String,
+) -> bool {
+    if epoch_after != epoch_before {
+        return false;
+    }
+    *PARKED_RULE_REASON.lock().unwrap() = Some(line);
+    true
+}
+
 /// D-C5-2: enter the setup state, and on entry publish the banner the text
 /// points at. The health check adds a registration or heartbeat shortfall to
 /// the line. A funding park or registry wait already in place stays
 /// underneath, notice included (D-C5-6 variant C), and applies again once the
 /// rule is found.
-fn park_for_firewall_rule(verdict: super::firewall::RuleVerdict) {
+fn park_for_firewall_rule(verdict: super::firewall::RuleVerdict, epoch_before: u64) {
+    if crate::commands::hardening::current_hardening_epoch() != epoch_before {
+        return;
+    }
     let entering = PARKED_RULE_REASON
         .lock()
         .unwrap()
@@ -1454,37 +1540,59 @@ impl FryVpnIntegration {
         // cannot move. Without the flag frynode resolves "node-identity"
         // against its working directory, so changing the storage root gave the
         // node a brand new Algorand account.
-        let identity_dir = node_identity_dir(&super::download::default_partners_base_dir());
-        let adopted = adopt_identity(
-            &super::download::partners_base_dir()
-                .join("fryvpn")
-                .join("node-identity"),
-            &identity_dir,
-        );
-        if !adopted.is_empty() {
-            info!(
-                files = ?adopted,
-                anchored = ?identity_dir,
-                "Adopted an existing fryDVPN node identity from the configured storage root (the originals were left in place)"
+        let offchain_no_algo = is_offchain_no_algo_mode();
+        let identity_dir = if offchain_no_algo {
+            // R7: isolated off-chain identity directory so previously funded
+            // `node-identity/account.txt` balances can NEVER be spent by frynode.
+            offchain_node_identity_dir(&super::download::default_partners_base_dir())
+        } else {
+            let anchored = node_identity_dir(&super::download::default_partners_base_dir());
+            let adopted = adopt_identity(
+                &super::download::partners_base_dir()
+                    .join("fryvpn")
+                    .join("node-identity"),
+                &anchored,
             );
-        }
+            if !adopted.is_empty() {
+                info!(
+                    files = ?adopted,
+                    anchored = ?anchored,
+                    "Adopted an existing fryDVPN node identity from the configured storage root (the originals were left in place)"
+                );
+            }
+            anchored
+        };
         args.push("-identity-dir".to_string());
         args.push(identity_dir.to_string_lossy().into_owned());
 
-        // BUG 6: hand frynode the device's OWN funded account. Without this it
-        // generated a fresh 0-ALGO identity and RegisterNode failed with an
-        // overspend the user could do nothing about.
-        let funding = self.resolve_funded_identity().await;
-        // Discord Bug #7: if default algonode failed DNS and Nodely fallback
-        // answered during the wallet read, steer frynode to Nodely as well.
-        if let Some(pos) = args.iter().position(|a| a == "-algod-server") {
-            if let Some(val) = args.get_mut(pos + 1) {
-                *val = Self::algod_server_for_frynode();
+        let funding = if offchain_no_algo {
+            // R7: Production off-chain mining requires ZERO user ALGO.
+            // Skip algod balance/registry gates completely, never pass a
+            // funded device mnemonic (zero chance of user ALGO spend), and
+            // stretch frynode's unused on-chain heartbeat timer to 24h.
+            *PARKED_FUNDING_REASON.lock().unwrap() = None;
+            *AWAITING_REGISTRY_READ.lock().unwrap() = false;
+            WALLET_WATCH.lock().unwrap().heartbeat_shortfall = None;
+            args.push("-heartbeat-seconds".to_string());
+            args.push("86400".to_string());
+            Ok(None)
+        } else {
+            // BUG 6: hand frynode the device's OWN funded account. Without this it
+            // generated a fresh 0-ALGO identity and RegisterNode failed with an
+            // overspend the user could do nothing about.
+            let res = self.resolve_funded_identity().await;
+            // Discord Bug #7: if default algonode failed DNS and Nodely fallback
+            // answered during the wallet read, steer frynode to Nodely as well.
+            if let Some(pos) = args.iter().position(|a| a == "-algod-server") {
+                if let Some(val) = args.get_mut(pos + 1) {
+                    *val = Self::algod_server_for_frynode();
+                }
             }
-        }
-        // FAIL-2: that was a fresh wallet read; the health loop's backoff
-        // counts from it.
-        WALLET_WATCH.lock().unwrap().restart_backoff();
+            // FAIL-2: that was a fresh wallet read; the health loop's backoff
+            // counts from it.
+            WALLET_WATCH.lock().unwrap().restart_backoff();
+            res
+        };
 
         // D-C5-2: frynode is never spawned while Windows Firewall has no rule
         // letting it accept connections; spawning it anyway is what showed the
@@ -1492,11 +1600,18 @@ impl FryVpnIntegration {
         // after the wallet read (which can take ~40 s), right before the spawn.
         // Offloaded: it blocks for up to PROBE_TIMEOUT, the slot the old
         // per-start rule step held in the toggle's 60 s bound.
+        let rule_epoch_before = crate::commands::hardening::current_hardening_epoch();
         let rule_binary = binary.clone();
         let rule = tokio::task::spawn_blocking(move || frynode_rule_verdict(&rule_binary))
             .await
             .unwrap_or(super::firewall::RuleVerdict::Unreadable);
         if rule != super::firewall::RuleVerdict::Admitted {
+            // R9 (H2): if hardening cleared while our firewall probe was in
+            // flight, do NOT re-park or re-publish the hardening banner.
+            if crate::commands::hardening::current_hardening_epoch() != rule_epoch_before {
+                info!("Hardening cleared while fryDVPN rule probe was in flight — skipping stale park");
+                return Ok(());
+            }
             // The rule gates spawning only: a node already running keeps running.
             let running = {
                 let mut sup = self.supervisor.lock().unwrap();
@@ -1505,7 +1620,10 @@ impl FryVpnIntegration {
             if !running {
                 // Off the async task: entering asks the elevation gate for the
                 // hardening banner.
-                let _ = tokio::task::spawn_blocking(move || park_for_firewall_rule(rule)).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    park_for_firewall_rule(rule, rule_epoch_before)
+                })
+                .await;
             }
             return Ok(());
         }
@@ -1670,15 +1788,32 @@ impl Integration for FryVpnIntegration {
         // D-C5-2: re-check the rule on every tick. The tick that finds it
         // falls through to the not-running branch below, which arms the
         // supervisor's ordinary restart, and `start()` spawns frynode.
+        let offchain_no_algo = is_offchain_no_algo_mode();
         let rule_parked = PARKED_RULE_REASON.lock().unwrap().clone();
         if let Some(reason) = rule_parked {
             let Ok(binary) = Self::binary_path() else {
                 return HealthStatus::Unhealthy(reason);
             };
+            let rule_epoch_before = crate::commands::hardening::current_hardening_epoch();
             let rule = tokio::task::spawn_blocking(move || frynode_rule_verdict(&binary))
                 .await
                 .unwrap_or(super::firewall::RuleVerdict::Unreadable);
             if rule != super::firewall::RuleVerdict::Admitted {
+                let rule_epoch_after = crate::commands::hardening::current_hardening_epoch();
+                if rule_epoch_after != rule_epoch_before {
+                    return HealthStatus::Starting;
+                }
+                if offchain_no_algo {
+                    let line = firewall_setup_reason(None);
+                    if !park_rule_if_epoch_unchanged(
+                        rule_epoch_before,
+                        crate::commands::hardening::current_hardening_epoch(),
+                        line.clone(),
+                    ) {
+                        return HealthStatus::Starting;
+                    }
+                    return HealthStatus::Unhealthy(line);
+                }
                 // An unregistered node short of the registration price shows
                 // that shortfall after the setup text; a registered node that
                 // cannot pay its next heartbeat shows D-C6-1's heartbeat text,
@@ -1695,17 +1830,46 @@ impl Integration for FryVpnIntegration {
                     _ => None,
                 };
                 let line = firewall_setup_reason(shortfall);
-                *PARKED_RULE_REASON.lock().unwrap() = Some(line.clone());
+                if !park_rule_if_epoch_unchanged(
+                    rule_epoch_before,
+                    crate::commands::hardening::current_hardening_epoch(),
+                    line.clone(),
+                ) {
+                    return HealthStatus::Starting;
+                }
                 return HealthStatus::Unhealthy(line);
             }
             *PARKED_RULE_REASON.lock().unwrap() = None;
+            let unpark_spawned = crate::commands::hardening::on_firewall_rule_admitted();
             info!("The Windows Firewall rule for frynode is in place - starting fryDVPN");
+            if unpark_spawned
+                && (offchain_no_algo
+                    || (PARKED_FUNDING_REASON.lock().unwrap().is_none()
+                        && !*AWAITING_REGISTRY_READ.lock().unwrap()))
+            {
+                return HealthStatus::Starting;
+            }
+        } else {
+            // R9: even when not rule-parked, if the hardening banner is still
+            // held in elevation_gate (e.g. user ran manual PowerShell externally),
+            // auto-clear it on the 30s health loop once rules are verified Admitted.
+            #[cfg(target_os = "windows")]
+            if crate::elevation_gate::blocked_reasons().contains_key("hardening") {
+                if let Ok(binary) = Self::binary_path() {
+                    let rule = tokio::task::spawn_blocking(move || frynode_rule_verdict(&binary))
+                        .await
+                        .unwrap_or(super::firewall::RuleVerdict::Unreadable);
+                    if rule == super::firewall::RuleVerdict::Admitted {
+                        crate::commands::hardening::on_firewall_rule_admitted();
+                    }
+                }
+            }
         }
 
         // D-C5-6 (variant C): a node that has not started waits for a registry
         // read that works. Unknown, never a restart and never a notice: nothing
         // is wrong with the node, and nothing is known about its registration.
-        if *AWAITING_REGISTRY_READ.lock().unwrap() {
+        if !offchain_no_algo && *AWAITING_REGISTRY_READ.lock().unwrap() {
             if !WALLET_WATCH.lock().unwrap().read_due() {
                 return HealthStatus::Unknown;
             }
@@ -1734,7 +1898,11 @@ impl Integration for FryVpnIntegration {
         // the moment the wallet is funded the park clears, the not-running
         // branch below arms the supervisor's existing restart, and `start()`
         // re-runs against a wallet that can pay — with no user toggling.
-        let parked = PARKED_FUNDING_REASON.lock().unwrap().clone();
+        let parked = if offchain_no_algo {
+            None
+        } else {
+            PARKED_FUNDING_REASON.lock().unwrap().clone()
+        };
         if let Some(reason) = parked {
             // FAIL-2: re-read on a bounded backoff, not on every check; in
             // between, the card keeps the last verdict.
@@ -1835,7 +2003,9 @@ impl Integration for FryVpnIntegration {
                 // D-C4-2: a registered node's health is frynode's own; the
                 // wallet only ever moves the UI notice.
                 HealthStatus::Healthy => {
-                    refresh_funding_notice().await;
+                    if !offchain_no_algo {
+                        refresh_funding_notice().await;
+                    }
                     return HealthStatus::Healthy;
                 }
                 other => last = other,

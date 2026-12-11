@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { ChevronDown, ChevronUp } from 'lucide-react'
 import Sidebar, { type NavPage } from './components/Sidebar'
 import TopBar from './components/TopBar'
@@ -29,6 +29,10 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { type HardeningWarning } from './lib/hardeningWarning'
 import { subscribeToHardeningStatus } from './lib/hardeningStatusEffect'
+import {
+  invokeHardeningRetryWithTimeout,
+  resolveManualHardeningCommand,
+} from './lib/hardeningRetryTimeout'
 
 // Truncated error banner with expandable details — raw multi-line backend
 // output (e.g. Docker logs) must never flood the layout.
@@ -211,20 +215,58 @@ function HardeningWarningBanner({
 }) {
   const [busy, setBusy] = useState(false)
   const [retryError, setRetryError] = useState<string | null>(null)
+  const [showManualFallback, setShowManualFallback] = useState(false)
+  const [fetchedManualCommand, setFetchedManualCommand] = useState<string | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    setRetryError(null)
+    if (warning.manualCommand) {
+      setFetchedManualCommand(null)
+    }
+  }, [warning])
+
+  const manualCommand = warning.manualCommand ?? fetchedManualCommand ?? undefined
 
   const retry = () => {
+    if (busy) return
     setBusy(true)
     setRetryError(null)
-    invoke('retry_hardening')
+    invokeHardeningRetryWithTimeout(() => invoke('retry_hardening'))
       .then(() => {
+        if (!mountedRef.current) return
         onSuccess()
         onDismiss()
       })
       // A failed retry re-emits `elevation-required`, which updates
-      // `warning` above via the listener in AppShell — this local error is
-      // just for the case the command itself rejects before that happens.
-      .catch((e) => setRetryError(String(e)))
-      .finally(() => setBusy(false))
+      // `warning` above via the listener in AppShell — this local error also
+      // surfaces timeout / IPC failures, clears the stuck spinner, and ensures
+      // the manual PowerShell fallback command is fetched even for boot-mounted
+      // banners where `warning.manualCommand` is initially undefined.
+      .catch((e) => {
+        if (!mountedRef.current) return
+        setRetryError(e instanceof Error ? e.message : String(e))
+        setShowManualFallback(true)
+        if (!warning.manualCommand) {
+          void resolveManualHardeningCommand(warning.manualCommand, () =>
+            invoke<string>('get_manual_hardening_command'),
+          ).then((cmd) => {
+            if (mountedRef.current && cmd) {
+              setFetchedManualCommand(cmd)
+            }
+          })
+        }
+      })
+      .finally(() => {
+        if (mountedRef.current) setBusy(false)
+      })
   }
 
   return (
@@ -236,39 +278,67 @@ function HardeningWarningBanner({
         fontFamily: 'var(--fb)',
         fontSize: 12,
         display: 'flex',
-        alignItems: 'center',
-        gap: 8,
-        flexWrap: 'wrap'
+        flexDirection: 'column',
+        gap: 6,
       }}
     >
-      <span style={{ fontWeight: 600, flexShrink: 0 }}>Security hardening:</span>
-      <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
-        {retryError ?? warning.reason}
-      </span>
-      <button
-        onClick={retry}
-        disabled={busy}
-        style={{
-          flexShrink: 0,
-          fontFamily: 'var(--fb)',
-          fontSize: 11,
-          padding: '4px 12px',
-          borderRadius: 'var(--radsm)',
-          border: '1px solid var(--teal)',
-          background: 'var(--tealg)',
-          color: 'var(--teal)',
-          cursor: busy ? 'default' : 'pointer',
-          opacity: busy ? 0.6 : 1
-        }}
-      >
-        {busy ? 'Retrying…' : 'Retry'}
-      </button>
-      <button
-        onClick={onDismiss}
-        style={{ flexShrink: 0, background: 'none', border: 'none', color: 'var(--t1)', cursor: 'pointer', fontSize: 11 }}
-      >
-        Dismiss
-      </button>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <span style={{ fontWeight: 600, flexShrink: 0 }}>Security hardening:</span>
+        <span
+          style={{
+            minWidth: 0,
+            overflow: retryError ? 'visible' : 'hidden',
+            textOverflow: retryError ? 'clip' : 'ellipsis',
+            whiteSpace: retryError ? 'normal' : 'nowrap',
+            flex: 1,
+          }}
+        >
+          {retryError ?? warning.reason}
+        </span>
+        <button
+          onClick={retry}
+          disabled={busy}
+          style={{
+            flexShrink: 0,
+            fontFamily: 'var(--fb)',
+            fontSize: 11,
+            padding: '4px 12px',
+            borderRadius: 'var(--radsm)',
+            border: '1px solid var(--teal)',
+            background: 'var(--tealg)',
+            color: 'var(--teal)',
+            cursor: busy ? 'default' : 'pointer',
+            opacity: busy ? 0.6 : 1
+          }}
+        >
+          {busy ? 'Retrying…' : 'Retry'}
+        </button>
+        <button
+          onClick={onDismiss}
+          style={{ flexShrink: 0, background: 'none', border: 'none', color: 'var(--t1)', cursor: 'pointer', fontSize: 11 }}
+        >
+          Dismiss
+        </button>
+      </div>
+      {(retryError || showManualFallback) && manualCommand && (
+        <pre
+          data-testid="hardening-manual-command"
+          style={{
+            margin: 0,
+            padding: '6px 8px',
+            background: 'var(--s0)',
+            border: '1px solid var(--amb)30',
+            borderRadius: 'var(--radsm)',
+            fontFamily: 'var(--fm)',
+            fontSize: 10,
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-all',
+            color: 'var(--t1)',
+          }}
+        >
+          {manualCommand}
+        </pre>
+      )}
     </div>
   )
 }

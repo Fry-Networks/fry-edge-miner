@@ -111,6 +111,17 @@ impl ApiClient {
         *self.bearer_token.write().unwrap() = token;
     }
 
+    /// R8: return a handle sharing the same base URL and HTTP connection pool
+    /// with an empty bearer token so token recovery can re-register without
+    /// wiping the stored device token before the server issues a replacement.
+    pub fn without_bearer(&self) -> Self {
+        Self {
+            base_url: self.base_url.clone(),
+            bearer_token: Arc::new(RwLock::new(String::new())),
+            http: self.http.clone(),
+        }
+    }
+
     pub fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
     }

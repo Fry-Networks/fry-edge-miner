@@ -133,6 +133,7 @@ pub(crate) fn build_ensure_program_rules_scripts(
                 .iter()
                 .map(|a| {
                     if a.starts_with("program=")
+                        || a.starts_with("name=")
                         || a.contains(char::is_whitespace)
                         || a.contains(PS_SINGLE_QUOTES)
                     {
@@ -322,6 +323,52 @@ pub(crate) fn rule_listing_script(rule_name: &str) -> String {
     )
 }
 
+/// D-C5-2 / R9: locale-independent PowerShell fallback that queries Windows
+/// Firewall rules matching `program`'s leaf executable name via
+/// `Get-NetFirewallApplicationFilter` regardless of rule `DisplayName`.
+/// Filtering by the leaf filename inside `Where-Object` BEFORE piping to
+/// `Get-NetFirewallRule` avoids 500+ N+1 CIM round-trips and keeps stdout
+/// well under 1 KB while still catching rules created manually (or via Windows
+/// Security Alert "Allow access") on non-English Windows where `netsh` is localized.
+pub(crate) fn rule_listing_by_program_script(program: &str) -> String {
+    let norm = normalize_program(program);
+    let leaf = norm
+        .rsplit('\\')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("frynode.exe");
+    let quoted_leaf = ps_quote(leaf);
+    let quoted_suffix = ps_quote(&format!("\\{leaf}"));
+    format!(
+        "$ErrorActionPreference = 'Stop'; try {{ \
+         [Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+         $leaf = {quoted_leaf}; $suffix = {quoted_suffix}; \
+         Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object {{ \
+         $_.Program -and $_.Program -ne 'Any' -and ($_.Program.ToLowerInvariant().EndsWith($suffix) -or $_.Program.ToLowerInvariant() -eq $leaf) \
+         }} | ForEach-Object {{ \
+         $prog = $_.Program; \
+         $_ | Get-NetFirewallRule -ErrorAction SilentlyContinue | ForEach-Object {{ \
+         'RULE|' + $_.Direction + '|' + $_.Enabled + '|' + $_.Action + '|' + $_.Profile + '|' + $prog }} }}; \
+         Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object {{ 'NET|' + $_.NetworkCategory }}; \
+         'END' }} catch {{ exit 3 }}"
+    )
+}
+
+fn rule_listing_by_program(program: &str) -> Option<String> {
+    let out = crate::supervisor::platform::command("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &rule_listing_by_program_script(program),
+        ])
+        .output_bounded(crate::supervisor::platform::PROBE_TIMEOUT)
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// D-C5-2: the listing `rule_verdict` reads. Unelevated — reading rules needs
 /// no admin — and bounded by PROBE_TIMEOUT. `None` when PowerShell failed or
 /// timed out.
@@ -433,9 +480,10 @@ pub(crate) fn normalize_program(program: &str) -> String {
 }
 
 /// `normalize_program` with the environment injected: surrounding quotes and
-/// spaces dropped, `%VAR%` expanded, `/` read as `\`, the `\\?\` prefix
-/// dropped, duplicate/trailing separators cleaned, and case folded, as Windows
-/// paths compare.
+/// spaces dropped, `%VAR%` expanded (case-insensitively), `/` read as `\`,
+/// NT/device prefixes (`\\?\UNC\`, `\\?\`, `\??\`, `\\.\`) normalized, `.`/`..`
+/// segments resolved, duplicate/trailing separators cleaned, and case folded,
+/// as Windows paths compare.
 fn normalize_program_with(program: &str, env: impl Fn(&str) -> Option<String>) -> String {
     let mut rest = program.trim().trim_matches('"').trim_matches('\'');
     let mut expanded = String::new();
@@ -445,7 +493,10 @@ fn normalize_program_with(program: &str, env: impl Fn(&str) -> Option<String>) -
         };
         let name = &rest[start + 1..start + 1 + len];
         expanded.push_str(&rest[..start]);
-        match env(name) {
+        let resolved = env(name)
+            .or_else(|| env(&name.to_ascii_uppercase()))
+            .or_else(|| env(&name.to_ascii_lowercase()));
+        match resolved {
             Some(value) => expanded.push_str(&value),
             None => expanded.push_str(&rest[start..start + len + 2]),
         }
@@ -453,22 +504,55 @@ fn normalize_program_with(program: &str, env: impl Fn(&str) -> Option<String>) -
     }
     expanded.push_str(rest);
     let slashed = expanded.replace('/', "\\");
-    let stripped = slashed.strip_prefix("\\\\?\\").unwrap_or(&slashed);
-    let mut collapsed = String::with_capacity(stripped.len());
-    let mut prev_slash = false;
-    for (idx, ch) in stripped.chars().enumerate() {
-        if ch == '\\' {
-            // Preserve a leading UNC `\\` prefix while collapsing interior `\\`.
-            if idx <= 1 || !prev_slash {
-                collapsed.push(ch);
-            }
-            prev_slash = true;
+    let slashed_lower = slashed.to_ascii_lowercase();
+    let normalized_prefix =
+        if slashed_lower.starts_with("\\\\?\\unc\\") || slashed_lower.starts_with("\\??\\unc\\") {
+            format!("\\\\{}", &slashed[8..])
+        } else if let Some(s) = slashed.strip_prefix("\\\\?\\") {
+            s.to_string()
+        } else if let Some(s) = slashed.strip_prefix("\\??\\") {
+            s.to_string()
+        } else if let Some(s) = slashed.strip_prefix("\\\\.\\") {
+            s.to_string()
         } else {
-            collapsed.push(ch);
-            prev_slash = false;
+            slashed
+        };
+    let is_unc = normalized_prefix.starts_with("\\\\");
+    let body = if is_unc {
+        normalized_prefix.trim_start_matches('\\')
+    } else {
+        normalized_prefix.as_str()
+    };
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in body.split('\\') {
+        if seg.is_empty() || seg == "." {
+            continue;
         }
+        if seg == ".." {
+            // Never pop a Windows drive prefix (`C:`) or UNC root (`\\server\share`).
+            let min_segments = if is_unc {
+                2
+            } else if segments
+                .first()
+                .is_some_and(|first| first.len() == 2 && first.ends_with(':'))
+            {
+                1
+            } else {
+                0
+            };
+            if segments.len() > min_segments {
+                segments.pop();
+            }
+            continue;
+        }
+        segments.push(seg);
     }
-    collapsed.trim_end_matches('\\').to_lowercase()
+    let joined = if is_unc {
+        format!("\\\\{}", segments.join("\\"))
+    } else {
+        segments.join("\\")
+    };
+    joined.trim_end_matches('\\').to_lowercase()
 }
 
 /// Native Win32 `netsh advfirewall firewall show rule ... verbose` parser.
@@ -545,6 +629,7 @@ pub(crate) fn netsh_rule_verdicts(netsh_output: &str, program: &str) -> (RuleVer
                 RuleVerdict::Disabled
             } else if !profile_covers(profiles, &["Public"])
                 && !profile_covers(profiles, &["Private"])
+                && !profile_covers(profiles, &["Domain"])
             {
                 RuleVerdict::ProfileNotCovered
             } else {
@@ -581,37 +666,95 @@ fn netsh_show_rule(name_arg: &str) -> Option<String> {
     }
 }
 
-/// Verify inbound + outbound allow rules for `program` using PowerShell CIM
-/// first and falling back to native Win32 `netsh advfirewall` (immune to .NET
-/// CLR `0xe0434352` crashes and also able to spot user-created rules for
-/// `frynode.exe` under any display name).
-pub(crate) fn verify_program_rules(rule_name: &str, program: &str) -> (RuleVerdict, RuleVerdict) {
-    let ps_listing = rule_listing(rule_name);
-    let ps_in = rule_verdict(ps_listing.as_deref(), program);
-    let ps_out = outbound_rule_verdict(ps_listing.as_deref(), program);
+/// PURE (R9 / H1): combine PowerShell CIM verdicts (named + by-program) with
+/// an optional profile-blind `netsh` fallback.
+///
+/// Security invariant: when PowerShell CIM succeeded and returned an
+/// authoritative negative verdict (`ProfileNotCovered` or `Disabled`) on a
+/// direction that neither PowerShell query admitted, we MUST NOT fall through
+/// to profile-blind `netsh_rule_verdicts()` — `netsh` does not know the active
+/// `Get-NetConnectionProfile` category and would wrongly admit a Private-only
+/// rule on a Public network. `netsh` is consulted only when PowerShell was
+/// `Unreadable` or did not find a matching rule (`Missing`/`WrongProgram`/
+/// `NotInboundAllow`).
+pub(crate) fn combine_program_rule_verdicts(
+    ps_named: (RuleVerdict, RuleVerdict),
+    ps_by_prog: Option<(RuleVerdict, RuleVerdict)>,
+    netsh_fallback: impl FnOnce() -> Option<(RuleVerdict, RuleVerdict)>,
+) -> (RuleVerdict, RuleVerdict) {
+    let best_ps = |a: RuleVerdict, b: Option<RuleVerdict>| -> RuleVerdict {
+        let rank = |v: RuleVerdict| match v {
+            RuleVerdict::Unreadable => 0,
+            RuleVerdict::Missing => 1,
+            RuleVerdict::NotInboundAllow => 2,
+            RuleVerdict::WrongProgram => 3,
+            RuleVerdict::Disabled => 4,
+            RuleVerdict::ProfileNotCovered => 5,
+            RuleVerdict::Admitted => 6,
+        };
+        match b {
+            Some(bv) if rank(bv) > rank(a) => bv,
+            _ => a,
+        }
+    };
+
+    let ps_in = best_ps(ps_named.0, ps_by_prog.map(|v| v.0));
+    let ps_out = best_ps(ps_named.1, ps_by_prog.map(|v| v.1));
     if ps_in == RuleVerdict::Admitted && ps_out == RuleVerdict::Admitted {
         return (RuleVerdict::Admitted, RuleVerdict::Admitted);
     }
 
-    if let Some(named_out) = netsh_show_rule(&format!("name={rule_name}")) {
-        let (nin, nout) = netsh_rule_verdicts(&named_out, program);
+    let authoritative_negative =
+        |v: RuleVerdict| matches!(v, RuleVerdict::ProfileNotCovered | RuleVerdict::Disabled);
+    if authoritative_negative(ps_in) || authoritative_negative(ps_out) {
+        return (ps_in, ps_out);
+    }
+
+    if let Some((nin, nout)) = netsh_fallback() {
         if nin == RuleVerdict::Admitted && nout == RuleVerdict::Admitted {
             return (RuleVerdict::Admitted, RuleVerdict::Admitted);
         }
-        if let Some(all_out) = netsh_show_rule("name=all") {
-            let (ain, aout) = netsh_rule_verdicts(&all_out, program);
-            if ain == RuleVerdict::Admitted && aout == RuleVerdict::Admitted {
-                return (RuleVerdict::Admitted, RuleVerdict::Admitted);
-            }
-            if ps_in == RuleVerdict::Unreadable {
-                return (ain, aout);
-            }
-        } else if ps_in == RuleVerdict::Unreadable {
+        if ps_in == RuleVerdict::Unreadable {
             return (nin, nout);
         }
     }
 
     (ps_in, ps_out)
+}
+
+/// Verify inbound + outbound allow rules for `program` using PowerShell CIM
+/// first (by rule name, then locale-independent by-program leaf match) and
+/// falling back to native Win32 `netsh advfirewall` only when PowerShell is
+/// unreadable or did not prove an authoritative profile/disabled rejection.
+pub(crate) fn verify_program_rules(rule_name: &str, program: &str) -> (RuleVerdict, RuleVerdict) {
+    let ps_listing = rule_listing(rule_name);
+    let ps_named = (
+        rule_verdict(ps_listing.as_deref(), program),
+        outbound_rule_verdict(ps_listing.as_deref(), program),
+    );
+    if ps_named.0 == RuleVerdict::Admitted && ps_named.1 == RuleVerdict::Admitted {
+        return (RuleVerdict::Admitted, RuleVerdict::Admitted);
+    }
+
+    let ps_by_prog = rule_listing_by_program(program).map(|listing| {
+        (
+            rule_verdict(Some(&listing), program),
+            outbound_rule_verdict(Some(&listing), program),
+        )
+    });
+
+    combine_program_rule_verdicts(ps_named, ps_by_prog, || {
+        let named_out = netsh_show_rule(&format!("name={rule_name}"))?;
+        let (nin, nout) = netsh_rule_verdicts(&named_out, program);
+        if nin == RuleVerdict::Admitted && nout == RuleVerdict::Admitted {
+            return Some((RuleVerdict::Admitted, RuleVerdict::Admitted));
+        }
+        if let Some(all_out) = netsh_show_rule("name=all") {
+            let (ain, aout) = netsh_rule_verdicts(&all_out, program);
+            return Some((ain, aout));
+        }
+        Some((nin, nout))
+    })
 }
 
 #[cfg(test)]

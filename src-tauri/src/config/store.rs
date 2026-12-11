@@ -343,6 +343,19 @@ impl ConfigStore {
             std::fs::create_dir_all(parent)?;
         }
         let tmp = Self::tmp_path_for(path);
+        // R8: on Unix, create the temp file atomically with mode 0600 (eliminating
+        // any File::create -> set_permissions TOCTOU window where persisted device
+        // tokens could briefly be readable by other local users).
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?
+        };
+        #[cfg(not(unix))]
         let mut file = std::fs::File::create(&tmp)?;
         let mut outcome = file.write_all(data.as_bytes());
         if outcome.is_ok() {

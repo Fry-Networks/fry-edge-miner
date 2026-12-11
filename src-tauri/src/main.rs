@@ -15,6 +15,9 @@ mod migration;
 mod nsis_hook_quoting_tests;
 mod poc;
 #[cfg(test)]
+#[path = "r7_r8_r9_fem_fixes_tests.rs"]
+mod r7_r8_r9_fem_fixes_tests;
+#[cfg(test)]
 #[path = "reinstall_crash_u6_tests.rs"]
 mod reinstall_crash_u6_tests;
 mod security_setup;
@@ -90,6 +93,51 @@ fn record_forwarded_health_event(
     if let Ok(mut map) = last_health.write() {
         map.insert(event.integration_id.clone(), event.status.clone());
     }
+}
+
+/// R9: Guard `last_health` writes in the 30s health loop with a monotonic
+/// hardening epoch. If a `fryvpn` `health_check()` started BEFORE hardening
+/// cleared (`epoch_before != epoch_after`) and finishes afterward with a stale
+/// `Awaiting administrator action` status, drop the stale write and return the
+/// fresher status already stored in `last_health` so the cleared banner is
+/// never resurrected.
+pub(crate) fn record_polled_health_if_fresh(
+    last_health: &RwLock<HashMap<String, HealthStatus>>,
+    integration_id: &str,
+    observed: &HealthStatus,
+    epoch_before: u64,
+    epoch_after: u64,
+) -> HealthStatus {
+    let stale_admin_park = integration_id == "fryvpn"
+        && epoch_after != epoch_before
+        && matches!(
+            observed,
+            HealthStatus::Unhealthy(reason)
+                if reason.contains(integrations::code_integrity::AWAITING_ADMIN_MARKER)
+        );
+    if stale_admin_park {
+        tracing::info!(
+            epoch_before,
+            epoch_after,
+            "Ignoring stale pre-hardening fryDVPN health result so cleared banner is not resurrected"
+        );
+        return last_health
+            .read()
+            .ok()
+            .and_then(|m| m.get(integration_id).cloned())
+            .filter(|h| {
+                !matches!(
+                    h,
+                    HealthStatus::Unhealthy(r)
+                        if r.contains(integrations::code_integrity::AWAITING_ADMIN_MARKER)
+                )
+            })
+            .unwrap_or(HealthStatus::Starting);
+    }
+    if let Ok(mut map) = last_health.write() {
+        map.insert(integration_id.to_string(), observed.clone());
+    }
+    observed.clone()
 }
 
 #[cfg(test)]
@@ -397,6 +445,16 @@ fn main() {
             // Process supervisor (created before registry — MysteriumIntegration needs Arc<Mutex<Supervisor>>)
             let supervisor = Arc::new(Mutex::new(Supervisor::new(log_dir.clone())));
 
+            // R7: Production FEM runs off-chain no-ALGO mode by default so users
+            // never need to send ALGO anywhere to mine (override only via
+            // explicit FEM_LEGACY_ONCHAIN_DVPN_GATE=1).
+            let offchain_no_algo = integrations::fryvpn::production_offchain_no_algo_default();
+            integrations::fryvpn::set_offchain_no_algo_mode(offchain_no_algo);
+            tracing::info!(
+                offchain_no_algo,
+                "Configured Fry dVPN off-chain no-ALGO mode"
+            );
+
             // Integration registry
             let mut registry = IntegrationRegistry::new();
             registry.register(Arc::new(integrations::mysterium::MysteriumIntegration {
@@ -578,6 +636,8 @@ fn main() {
             }
 
             let last_health = Arc::new(RwLock::new(HashMap::<String, HealthStatus>::new()));
+            let last_integration_error =
+                Arc::new(RwLock::new(HashMap::<String, Option<String>>::new()));
 
             // Startup re-install + auto-start moved to an async recovery task
             // below — it must never block app boot (a Docker-dependent
@@ -586,6 +646,16 @@ fn main() {
 
             let integration_count = registry.total_count();
             let registry = Arc::new(Mutex::new(registry));
+
+            // R9: Register shared unpark context so external/manual PowerShell
+            // firewall admission detected by `get_hardening_status` or the 30s
+            // health loop immediately clears `last_health["fryvpn"]` and starts
+            // fryDVPN without changing `get_hardening_status`'s Gate 1 signature.
+            commands::hardening::register_unpark_context(
+                registry.clone(),
+                last_health.clone(),
+                last_integration_error.clone(),
+            );
 
             let cached_base_reward = Arc::new(AtomicU64::new(0));
             let cached_reward_config = Arc::new(RwLock::new(None::<crate::api::types::RewardConfig>));
@@ -630,6 +700,7 @@ fn main() {
                             let reg = check_registry.lock().unwrap();
                             (reg.is_enabled(&id_check), reg.get(&id_check))
                         };
+                        let epoch_before = commands::hardening::current_hardening_epoch();
                         let health = if !enabled {
                             HealthStatus::Stopped
                         } else {
@@ -641,10 +712,14 @@ fn main() {
                                 None => HealthStatus::Unknown,
                             }
                         };
-                        if let Ok(mut map) = last_health_check.write() {
-                            map.insert(id_check.clone(), health.clone());
-                        }
-                        health
+                        let epoch_after = commands::hardening::current_hardening_epoch();
+                        record_polled_health_if_fresh(
+                            &last_health_check,
+                            &id_check,
+                            &health,
+                            epoch_before,
+                            epoch_after,
+                        )
                     };
 
                     let restart_fn = move || {
@@ -924,6 +999,21 @@ fn main() {
             // 401 token-recovery cooldown, shared with the reporting loop.
             let last_token_recovery: Arc<RwLock<Option<std::time::Instant>>> =
                 Arc::new(RwLock::new(None));
+            // R8: Shared monotonic next-due deadline coordinating lease renewal
+            // across the PoC tick and the dedicated TTL-aware scheduler so there
+            // is never a dual-loop race, unjittered 60s herd, or Revoked spam.
+            let initial_lease_seed = cfg
+                .install_id
+                .clone()
+                .unwrap_or_else(|| "boot".to_string());
+            let initial_lease_delay = Duration::from_secs(5)
+                + commands::device::compute_renewal_jitter(
+                    &initial_lease_seed,
+                    Duration::from_secs(25),
+                );
+            let next_lease_due: Arc<RwLock<std::time::Instant>> = Arc::new(RwLock::new(
+                std::time::Instant::now() + initial_lease_delay,
+            ));
 
             // PoC reporter + lease renewal timer (every 10 minutes)
             let poc_config = config_store.clone();
@@ -936,6 +1026,7 @@ fn main() {
             let poc_cache_loop = poc_cache.clone();
             let poc_reporting = reporting_status.clone();
             let poc_recovery_at = last_token_recovery.clone();
+            let poc_next_lease_due = next_lease_due.clone();
             // Commit 3: registration-retry cooldown, same idiom as the 401 one.
             let last_registration_completion: Arc<RwLock<Option<std::time::Instant>>> =
                 Arc::new(RwLock::new(None));
@@ -1061,26 +1152,44 @@ fn main() {
                             .as_ref()
                             .err()
                             .and_then(commands::device::api_error_status);
-                        if poc_err_status == Some(401) {
+                        let poc_explicit_revocation = poc_result.as_ref().err().is_some_and(|e| {
+                            let (status, raw_body) = commands::device::api_error_status_and_body(e);
+                            matches!(
+                                commands::device::classify_auth_rejection(status, &raw_body),
+                                commands::device::AuthRejectionKind::ExplicitRevocation(_)
+                            )
+                        });
+                        if poc_err_status == Some(401) && !poc_explicit_revocation {
                             consecutive_401s = consecutive_401s.saturating_add(1);
                         } else {
                             consecutive_401s = 0;
                         }
-                        if commands::device::should_attempt_rejection_recovery(
-                            poc_err_status,
-                            cfg.device_token.is_some(),
-                            *poc_recovery_at.read().unwrap(),
-                            std::time::Instant::now(),
-                            commands::device::TOKEN_RECOVERY_COOLDOWN,
-                        ) || commands::device::should_attempt_stranded_recovery(
-                            poc_err_status,
-                            cfg.device_token.is_some(),
-                            consecutive_401s,
-                            *poc_recovery_at.read().unwrap(),
-                            std::time::Instant::now(),
-                            commands::device::TOKEN_RECOVERY_COOLDOWN,
-                        ) {
-                            *poc_recovery_at.write().unwrap() = Some(std::time::Instant::now());
+                        let should_recover_poc = if poc_explicit_revocation {
+                            false
+                        } else if let Ok(mut guard) = poc_recovery_at.write() {
+                            let now = std::time::Instant::now();
+                            let eligible = commands::device::should_attempt_rejection_recovery(
+                                poc_err_status,
+                                cfg.device_token.is_some(),
+                                *guard,
+                                now,
+                                commands::device::TOKEN_RECOVERY_COOLDOWN,
+                            ) || commands::device::should_attempt_stranded_recovery(
+                                poc_err_status,
+                                cfg.device_token.is_some(),
+                                consecutive_401s,
+                                *guard,
+                                now,
+                                commands::device::TOKEN_RECOVERY_COOLDOWN,
+                            );
+                            if eligible {
+                                *guard = Some(now);
+                            }
+                            eligible
+                        } else {
+                            false
+                        };
+                        if should_recover_poc {
                             // An attempt consumes the 401-run evidence — the
                             // stranded path must re-earn 3 consecutive 401s
                             // before the next attempt (cooldown also applies).
@@ -1193,59 +1302,65 @@ fn main() {
                             }
                         }
 
-                        // --- Lease renewal (acquire or renew each tick) ---
+                        // --- R8: Coordinated lease renewal fallback (guarded by shared
+                        // `next_lease_due` owned by the TTL+jitter scheduler below so
+                        // there is never a dual-loop race or unjittered 60s herd). ---
                         if let Some(ref install_id) = cfg.install_id {
-                            let action = api::types::LeaseAction::default();
-                            // Try renew first; if denied (no active lease), acquire
-                            let lease_outcome: Result<bool, String> =
-                                match api::leases::renew(&poc_client, key, install_id, &action).await {
-                                    Ok(resp) if resp.granted => {
-                                        tracing::debug!(
-                                            miner_key = key.as_str(),
-                                            ttl = resp.ttl_seconds,
-                                            "Lease renewed"
-                                        );
-                                        Ok(true)
+                            let due_now = poc_next_lease_due
+                                .write()
+                                .map(|mut due| {
+                                    let now = std::time::Instant::now();
+                                    if now >= *due {
+                                        // Reserve slot while renewing so Loop 2 does not collide.
+                                        *due = now + Duration::from_secs(60);
+                                        true
+                                    } else {
+                                        false
                                     }
-                                    _ => {
-                                        // Renew failed or denied — try acquire
-                                        match api::leases::acquire(&poc_client, key, install_id, &action).await {
-                                            Ok(resp) if resp.granted => {
-                                                tracing::info!(
-                                                    miner_key = key.as_str(),
-                                                    "Lease acquired"
-                                                );
-                                                Ok(true)
-                                            }
-                                            Ok(resp) => {
-                                                tracing::warn!(
-                                                    miner_key = key.as_str(),
-                                                    error_code = resp.error_code.as_deref().unwrap_or("none"),
-                                                    "Lease denied"
-                                                );
-                                                Err(format!(
-                                                    "lease denied ({})",
-                                                    resp.error_code.as_deref().unwrap_or("no active lease")
-                                                ))
-                                            }
-                                            Err(e) => {
-                                                tracing::warn!(error = %e, "Lease acquire failed");
-                                                Err(e.to_string())
-                                            }
-                                        }
+                                })
+                                .unwrap_or(false);
+                            if due_now {
+                                let outcome =
+                                    commands::device::renew_or_acquire_lease_with_recovery(
+                                        &poc_config,
+                                        &poc_client,
+                                        key,
+                                        install_id,
+                                        &poc_recovery_at,
+                                    )
+                                    .await;
+                                let (active, err_msg, next_sleep) = match outcome {
+                                    commands::device::LeaseRenewalOutcome::Active {
+                                        ttl_seconds,
+                                        ..
+                                    } => (
+                                        true,
+                                        None,
+                                        commands::device::next_lease_renewal_delay(
+                                            ttl_seconds,
+                                            900,
+                                            install_id,
+                                        ),
+                                    ),
+                                    commands::device::LeaseRenewalOutcome::Revoked(msg) => {
+                                        (false, Some(msg), Duration::from_secs(600))
                                     }
+                                    commands::device::LeaseRenewalOutcome::TransientError(msg) => (
+                                        false,
+                                        Some(msg),
+                                        commands::device::next_lease_renewal_delay(
+                                            Some(90),
+                                            90,
+                                            install_id,
+                                        ),
+                                    ),
                                 };
-                            {
-                                let mut st = poc_reporting.write().unwrap();
-                                match lease_outcome {
-                                    Ok(_) => {
-                                        st.lease_active = true;
-                                        st.lease_error = None;
-                                    }
-                                    Err(msg) => {
-                                        st.lease_active = false;
-                                        st.lease_error = Some(msg);
-                                    }
+                                if let Ok(mut due) = poc_next_lease_due.write() {
+                                    *due = std::time::Instant::now() + next_sleep;
+                                }
+                                if let Ok(mut st) = poc_reporting.write() {
+                                    st.lease_active = active;
+                                    st.lease_error = err_msg;
                                 }
                             }
                         }
@@ -1317,6 +1432,105 @@ fn main() {
                 }
             });
 
+            // R8: Proactive TTL-aware background lease + token renewal scheduler
+            // with deterministic per-node jitter, coordinated with Loop 1 via
+            // `next_lease_due` so multi-PC fleets stay enrolled and mining
+            // indefinitely across sleep/wake or PoC stalls without dual-loop races.
+            {
+                let renew_config = config_store.clone();
+                let renew_client = api_client.clone();
+                let renew_reporting = reporting_status.clone();
+                let renew_recovery_at = last_token_recovery.clone();
+                let renew_next_due = next_lease_due.clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        let wait_for = renew_next_due
+                            .read()
+                            .map(|due| due.saturating_duration_since(std::time::Instant::now()))
+                            .unwrap_or(Duration::from_secs(30));
+                        if !wait_for.is_zero() {
+                            tokio::time::sleep(wait_for).await;
+                        }
+                        let claimed = renew_next_due
+                            .write()
+                            .map(|mut due| {
+                                let now = std::time::Instant::now();
+                                if now >= *due {
+                                    *due = now + Duration::from_secs(60);
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if !claimed {
+                            continue;
+                        }
+                        let cfg = renew_config.get();
+                        let (Some(key), Some(install_id)) = (cfg.miner_key, cfg.install_id) else {
+                            if let Ok(mut due) = renew_next_due.write() {
+                                *due = std::time::Instant::now() + Duration::from_secs(60);
+                            }
+                            continue;
+                        };
+                        let outcome = commands::device::renew_or_acquire_lease_with_recovery(
+                            &renew_config,
+                            &renew_client,
+                            &key,
+                            &install_id,
+                            &renew_recovery_at,
+                        )
+                        .await;
+                        let (active, err_msg, next_sleep) = match outcome {
+                            commands::device::LeaseRenewalOutcome::Active {
+                                ttl_seconds,
+                                token_rotated,
+                                ..
+                            } => {
+                                tracing::debug!(
+                                    miner_key = key.as_str(),
+                                    ttl = ?ttl_seconds,
+                                    token_rotated,
+                                    "Lease active"
+                                );
+                                (
+                                    true,
+                                    None,
+                                    commands::device::next_lease_renewal_delay(
+                                        ttl_seconds,
+                                        900,
+                                        &install_id,
+                                    ),
+                                )
+                            }
+                            commands::device::LeaseRenewalOutcome::Revoked(msg) => {
+                                // Retain safe manual fallback: explicit 600s backoff.
+                                (false, Some(msg), Duration::from_secs(600))
+                            }
+                            commands::device::LeaseRenewalOutcome::TransientError(msg) => (
+                                false,
+                                Some(msg),
+                                commands::device::next_lease_renewal_delay(
+                                    Some(90),
+                                    90,
+                                    &install_id,
+                                ),
+                            ),
+                        };
+                        if let Ok(mut due) = renew_next_due.write() {
+                            *due = std::time::Instant::now() + next_sleep;
+                        }
+                        let snapshot = {
+                            let mut st = renew_reporting.write().unwrap();
+                            st.lease_active = active;
+                            st.lease_error = err_msg;
+                            st.clone()
+                        };
+                        crate::events::emit("reporting-status", snapshot);
+                    }
+                });
+            }
+
             // Manage shared state
             app.manage(AppState {
                 reporting_status,
@@ -1326,7 +1540,7 @@ fn main() {
                 api_client,
                 cached_base_reward,
                 last_health,
-                last_integration_error: Arc::new(RwLock::new(HashMap::new())),
+                last_integration_error,
                 poc_cache,
                 cached_reward_config,
                 cached_stake_tiers,
@@ -1371,6 +1585,7 @@ fn main() {
             commands::updates::install_update,
             commands::hardening::retry_hardening,
             commands::hardening::get_hardening_status,
+            commands::hardening::get_manual_hardening_command,
         ])
         .build(tauri::generate_context!())
         .expect("error while running FEM")

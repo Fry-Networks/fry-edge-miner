@@ -611,6 +611,8 @@ pub(crate) fn clear_local_identity_in(
             cfg.device_token = None;
             cfg.last_reported_version = None;
             cfg.key_auto_generated_unregistered = false;
+            cfg.last_lease_renewed_at = None;
+            cfg.last_token_renewed_at = None;
         })
         .map_err(|e| e.to_string())?;
 
@@ -880,6 +882,7 @@ pub fn should_attempt_stranded_recovery(
 }
 
 /// Drop the stored per-device token. Returns true when one was actually held.
+#[cfg_attr(not(test), allow(dead_code))] // kept for its pinned unit tests; attempt_token_recovery now preserves the old token until register succeeds
 pub fn clear_device_token_in(cfg: &mut crate::config::FemConfig) -> bool {
     if cfg.device_token.is_none() {
         return false;
@@ -924,16 +927,16 @@ pub async fn attempt_token_recovery(
 
     tracing::warn!(
         miner_key = %miner_key,
-        "Server rejected the device token (HTTP 401) — clearing it and re-registering"
+        "Server rejected the device token (HTTP 401/403) — requesting a replacement token without wiping the current one first"
     );
 
-    // Drop the dead token first so the re-registration goes out with no stale credential.
-    if let Err(e) = config.update(|c| {
-        clear_device_token_in(c);
-    }) {
-        tracing::warn!(error = %e, "Failed to persist device_token clear — continuing in memory");
-    }
-    api_client.set_bearer_token(config.get().effective_api_token());
+    // R8 (C2 fix): NEVER wipe `cfg.device_token` on disk or clear `api_client`'s
+    // bearer token BEFORE `installations::register()` succeeds — otherwise a
+    // transient 5xx/network outage during recovery permanently destroys the
+    // stored device token. Send the recovery registration through an
+    // unauthenticated clone of the HTTP client, and only persist + swap the
+    // bearer token once the server returns a fresh non-empty `device_token`.
+    let unauth_client = api_client.without_bearer();
 
     // Field sourcing: identical to register_device and attempt_device_token_migration.
     let heartbeat = crate::api::types::InstallationHeartbeat {
@@ -950,10 +953,11 @@ pub async fn attempt_token_recovery(
         device_name: cfg.device_name.clone(),
     };
 
-    match crate::api::installations::register(api_client, &heartbeat).await {
-        Ok(resp) => match resp.device_token {
+    match crate::api::installations::register(&unauth_client, &heartbeat).await {
+        Ok(resp) => match resp.device_token.filter(|t| !t.trim().is_empty()) {
             Some(token) => match config.update(|c| {
                 c.device_token = Some(token.clone());
+                c.last_token_renewed_at = Some(chrono::Utc::now().to_rfc3339());
             }) {
                 Ok(()) => {
                     api_client.set_bearer_token(token);
@@ -974,10 +978,278 @@ pub async fn attempt_token_recovery(
             tracing::warn!(
                 miner_key = %miner_key,
                 error = %e,
-                "Token recovery failed — retrying after the cooldown"
+                "Token recovery failed — retaining existing token and retrying after the cooldown"
             );
             false
         }
+    }
+}
+
+/// R8: Classification of an HTTP error returned by a lease or PoC endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthRejectionKind {
+    /// Server explicitly revoked this device/token — stop automatic rotation
+    /// and retain safe manual re-enrollment fallback.
+    ExplicitRevocation(String),
+    /// Transient or expired 401/403 token rejection — safe to auto-recover in
+    /// the background without any manual user intervention or QR scan.
+    TransientOrExpired,
+    /// Non-auth error (network, 5xx, 404, 409, etc.).
+    NotAuthError,
+}
+
+/// PURE (R8): distinguish explicit server revocation from a transient/expired
+/// token 401/403 so multi-PC fleets auto-renew indefinitely while honoring an
+/// explicit operator revocation cleanly.
+pub fn classify_auth_rejection(status: Option<u16>, body: &str) -> AuthRejectionKind {
+    if !matches!(status, Some(401 | 403)) {
+        return AuthRejectionKind::NotAuthError;
+    }
+    let upper = body.to_ascii_uppercase();
+    for marker in [
+        "TOKEN_REVOKED",
+        "DEVICE_REVOKED",
+        "INSTALL_REVOKED",
+        "REVOKED_BY_OPERATOR",
+        "UNREGISTERED_KEY",
+    ] {
+        if upper.contains(marker) {
+            return AuthRejectionKind::ExplicitRevocation(format!(
+                "Server revoked device authorization ({marker}) — re-enroll this device in Settings if intended"
+            ));
+        }
+    }
+    AuthRejectionKind::TransientOrExpired
+}
+
+/// PURE (R8): deterministic per-node jitter derived from SHA-256(`install_id`)
+/// so multi-PC fleets starting or waking together spread lease renewals evenly
+/// instead of thundering-herding the API at the exact same second.
+pub fn compute_renewal_jitter(install_id: &str, max_jitter: Duration) -> Duration {
+    use sha2::{Digest, Sha256};
+    let max_ms = max_jitter.as_millis() as u64;
+    if max_ms == 0 {
+        return Duration::ZERO;
+    }
+    let digest = Sha256::digest(install_id.as_bytes());
+    let hash_u64 = u64::from_le_bytes(digest[..8].try_into().unwrap_or([0u8; 8]));
+    Duration::from_millis(hash_u64 % (max_ms + 1))
+}
+
+/// PURE (R8): proactive lease renewal delay given the server's reported TTL
+/// (or default 900s) and `install_id`. Fires at 55% of TTL + up to 15%
+/// deterministic jitter (strictly <= 70% of TTL, bounded to [15s, 600s]) so
+/// leases never expire across multi-PC setups.
+pub fn next_lease_renewal_delay(
+    ttl_seconds: Option<i64>,
+    default_ttl_secs: u64,
+    install_id: &str,
+) -> Duration {
+    let ttl = ttl_seconds
+        .filter(|&t| t > 0)
+        .map(|t| (t as u64).clamp(1, 86_400))
+        .unwrap_or_else(|| default_ttl_secs.clamp(60, 86_400));
+    let base_secs = ttl.saturating_mul(55) / 100;
+    let max_jitter_secs = (ttl.saturating_mul(15) / 100).max(1);
+    let jitter = compute_renewal_jitter(install_id, Duration::from_secs(max_jitter_secs));
+    let total = Duration::from_secs(base_secs).saturating_add(jitter);
+    let floor = if ttl >= 120 {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(15)
+    };
+    let ceiling = Duration::from_secs((ttl.saturating_mul(75) / 100).clamp(15, 600));
+    total.clamp(floor, ceiling)
+}
+
+/// R8: Outcome of a single background lease renewal + auto-recovery cycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseRenewalOutcome {
+    Active {
+        ttl_seconds: Option<i64>,
+        expires_at: Option<String>,
+        token_rotated: bool,
+    },
+    Revoked(String),
+    TransientError(String),
+}
+
+pub fn api_error_status_and_body(err: &crate::api::client::ApiError) -> (Option<u16>, String) {
+    match err {
+        crate::api::client::ApiError::HttpStatus(code, body) => (Some(*code), body.clone()),
+        _ => (None, err.to_string()),
+    }
+}
+
+fn should_persist_lease_timestamp(last: Option<&str>, force: bool) -> bool {
+    if force {
+        return true;
+    }
+    let Some(raw) = last else {
+        return true;
+    };
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|dt| (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_seconds() >= 300)
+        .unwrap_or(true)
+}
+
+/// R8: Renew or acquire a mining lease with automatic transient 401/403 token
+/// recovery and atomic 0600 persistence, retaining safe manual fallback ONLY on
+/// explicit server revocation.
+pub async fn renew_or_acquire_lease_with_recovery(
+    config: &std::sync::Arc<crate::config::store::ConfigStore>,
+    api_client: &std::sync::Arc<crate::api::client::ApiClient>,
+    miner_key: &str,
+    install_id: &str,
+    last_recovery_at: &std::sync::Arc<std::sync::RwLock<Option<std::time::Instant>>>,
+) -> LeaseRenewalOutcome {
+    let action = crate::api::types::LeaseAction::default();
+    let mut token_rotated = false;
+
+    // Single `.write()` lock guard across cooldown check + timestamp claim
+    // prevents TOCTOU races between concurrent callers. Allows recovery on
+    // lease 401/403 whenever the device holds a token OR has an `install_id`
+    // with no stored token yet.
+    enum RecoveryDecision {
+        Proceed(Option<String>),
+        Skip,
+        Revoked(String),
+    }
+
+    let claim_recovery_if_transient = |err: &crate::api::client::ApiError| -> RecoveryDecision {
+        let (status, body) = api_error_status_and_body(err);
+        match classify_auth_rejection(status, &body) {
+            AuthRejectionKind::ExplicitRevocation(reason) => RecoveryDecision::Revoked(reason),
+            AuthRejectionKind::TransientOrExpired => {
+                let cfg = config.get();
+                let eligible = cfg.device_token.is_some() || cfg.install_id.is_some();
+                if !eligible {
+                    return RecoveryDecision::Skip;
+                }
+                let Ok(mut guard) = last_recovery_at.write() else {
+                    return RecoveryDecision::Skip;
+                };
+                let now = std::time::Instant::now();
+                let cooldown_ok = match *guard {
+                    Some(prev) => now.saturating_duration_since(prev) >= TOKEN_RECOVERY_COOLDOWN,
+                    None => true,
+                };
+                if cooldown_ok {
+                    *guard = Some(now);
+                    RecoveryDecision::Proceed(cfg.device_token)
+                } else {
+                    RecoveryDecision::Skip
+                }
+            }
+            AuthRejectionKind::NotAuthError => RecoveryDecision::Skip,
+        }
+    };
+
+    // Step 1: PATCH renew existing lease.
+    match crate::api::leases::renew(api_client, miner_key, install_id, &action).await {
+        Ok(resp) if resp.granted => {
+            if should_persist_lease_timestamp(config.get().last_lease_renewed_at.as_deref(), false)
+            {
+                let now = chrono::Utc::now().to_rfc3339();
+                let _ = config.update(|c| c.last_lease_renewed_at = Some(now));
+            }
+            return LeaseRenewalOutcome::Active {
+                ttl_seconds: resp.ttl_seconds,
+                expires_at: resp.expires_at,
+                token_rotated: false,
+            };
+        }
+        Err(ref e) => match claim_recovery_if_transient(e) {
+            RecoveryDecision::Revoked(revoked_reason) => {
+                tracing::warn!(
+                    miner_key,
+                    reason = %revoked_reason,
+                    "Lease renewal rejected with explicit server revocation"
+                );
+                return LeaseRenewalOutcome::Revoked(revoked_reason);
+            }
+            RecoveryDecision::Proceed(observed_token) => {
+                if attempt_token_recovery(config, api_client, observed_token.as_deref()).await {
+                    token_rotated = true;
+                    if let Ok(resp) =
+                        crate::api::leases::renew(api_client, miner_key, install_id, &action).await
+                    {
+                        if resp.granted {
+                            let now = chrono::Utc::now().to_rfc3339();
+                            let _ = config.update(|c| c.last_lease_renewed_at = Some(now));
+                            return LeaseRenewalOutcome::Active {
+                                ttl_seconds: resp.ttl_seconds,
+                                expires_at: resp.expires_at,
+                                token_rotated: true,
+                            };
+                        }
+                    }
+                }
+            }
+            RecoveryDecision::Skip => {}
+        },
+        Ok(_) => {}
+    }
+
+    // Step 2: Fallback to POST acquire (no active lease or renew denied).
+    match crate::api::leases::acquire(api_client, miner_key, install_id, &action).await {
+        Ok(resp) if resp.granted => {
+            if should_persist_lease_timestamp(
+                config.get().last_lease_renewed_at.as_deref(),
+                token_rotated,
+            ) {
+                let now = chrono::Utc::now().to_rfc3339();
+                let _ = config.update(|c| c.last_lease_renewed_at = Some(now));
+            }
+            LeaseRenewalOutcome::Active {
+                ttl_seconds: resp.ttl_seconds,
+                expires_at: resp.expires_at,
+                token_rotated,
+            }
+        }
+        Ok(resp) => {
+            let code = resp.error_code.as_deref().unwrap_or("no active lease");
+            tracing::warn!(miner_key, error_code = code, "Lease denied");
+            LeaseRenewalOutcome::TransientError(format!("lease denied ({code})"))
+        }
+        Err(ref e) => match claim_recovery_if_transient(e) {
+            RecoveryDecision::Revoked(revoked_reason) => {
+                tracing::warn!(
+                    miner_key,
+                    reason = %revoked_reason,
+                    "Lease acquire rejected with explicit server revocation"
+                );
+                LeaseRenewalOutcome::Revoked(revoked_reason)
+            }
+            RecoveryDecision::Proceed(observed_token) if !token_rotated => {
+                if attempt_token_recovery(config, api_client, observed_token.as_deref()).await {
+                    match crate::api::leases::acquire(api_client, miner_key, install_id, &action)
+                        .await
+                    {
+                        Ok(resp) if resp.granted => {
+                            let now = chrono::Utc::now().to_rfc3339();
+                            let _ = config.update(|c| c.last_lease_renewed_at = Some(now));
+                            return LeaseRenewalOutcome::Active {
+                                ttl_seconds: resp.ttl_seconds,
+                                expires_at: resp.expires_at,
+                                token_rotated: true,
+                            };
+                        }
+                        Ok(resp) => {
+                            let code = resp.error_code.as_deref().unwrap_or("no active lease");
+                            return LeaseRenewalOutcome::TransientError(format!(
+                                "lease denied ({code})"
+                            ));
+                        }
+                        Err(err2) => return LeaseRenewalOutcome::TransientError(err2.to_string()),
+                    }
+                }
+                LeaseRenewalOutcome::TransientError(e.to_string())
+            }
+            RecoveryDecision::Proceed(_) | RecoveryDecision::Skip => {
+                LeaseRenewalOutcome::TransientError(e.to_string())
+            }
+        },
     }
 }
 

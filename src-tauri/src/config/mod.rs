@@ -115,6 +115,12 @@ pub struct FemConfig {
     /// RDN + AEM/Olostep + BM) so none are silently dropped.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_legacy_keys: Vec<String>,
+    /// R8: RFC3339 timestamp of the last automatic background lease renewal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_lease_renewed_at: Option<String>,
+    /// R8: RFC3339 timestamp of the last automatic per-device token renewal/rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_token_renewed_at: Option<String>,
     /// B3: every key in fem_config.json this build does not recognise.
     ///
     /// `ConfigStore` saves by serializing this whole struct over the file, so
@@ -199,6 +205,8 @@ impl Default for FemConfig {
             debug_logging_enabled: false,
             key_auto_generated_unregistered: false,
             linked_legacy_keys: Vec::new(),
+            last_lease_renewed_at: None,
+            last_token_renewed_at: None,
             extra: serde_json::Map::new(),
         }
     }

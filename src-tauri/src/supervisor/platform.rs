@@ -284,14 +284,48 @@ pub fn output_bounded(
     cmd: &mut std::process::Command,
     timeout: std::time::Duration,
 ) -> io::Result<std::process::Output> {
+    use std::io::Read;
     use std::process::Stdio;
     const POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+
+    // Drain stdout and stderr concurrently on dedicated reader threads BEFORE
+    // polling `child.try_wait()`. On Windows the anonymous pipe buffer is only
+    // 4 KB; waiting for the child to exit before reading pipes causes any
+    // command emitting >4 KB (such as `netsh show rule` or PowerShell CIM
+    // queries) to block forever in write() until `timeout` kills it.
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
     let started = std::time::Instant::now();
     loop {
         match child.try_wait()? {
-            Some(_) => return child.wait_with_output(),
+            Some(status) => {
+                let stdout = stdout_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let stderr = stderr_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
             None => {
                 if started.elapsed() >= timeout {
                     let _ = child.kill();
@@ -305,6 +339,9 @@ pub fn output_bounded(
                              leaking the handle rather than hanging the caller"
                         );
                     }
+                    // Reader threads are intentionally detached on timeout so an
+                    // inherited grandchild holding a pipe handle open cannot
+                    // defeat the bounded deadline.
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         format!("command timed out after {}s", timeout.as_secs()),
