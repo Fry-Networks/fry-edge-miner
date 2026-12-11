@@ -172,6 +172,22 @@ impl Drop for PartFileGuard {
     }
 }
 
+/// R10: unique per-process, per-attempt, monotonic-sequence sidecar filename so
+/// a `.part` temp file can never collide with `dest` (even if `dest` itself
+/// ends in `.part`) or concurrent downloads in the same process.
+fn part_path_for(dest: &Path, attempt: u32) -> PathBuf {
+    static PART_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = PART_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let base = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_string());
+    dest.with_file_name(format!(
+        "{base}.{}.{attempt}.{seq}.part",
+        std::process::id()
+    ))
+}
+
 /// Download a file with explicit User-Agent and optional Bearer auth token.
 pub async fn download_file_with_options(
     url: &str,
@@ -213,17 +229,69 @@ pub async fn download_file_with_options(
                     if let Some(parent) = dest.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
-                    let part_path = dest.with_extension("part");
+                    let expected_len = response.content_length();
+                    // Clean up any legacy 0-byte `*.part` sidecar left by older FEM versions
+                    // without ever deleting `dest` itself if `dest` ends in `.part`.
+                    if dest.extension().is_none_or(|ext| ext != "part") {
+                        let _ = std::fs::remove_file(dest.with_extension("part"));
+                    }
+                    let part_path = part_path_for(dest, attempt);
+                    let _ = std::fs::remove_file(&part_path);
                     let mut part_guard = PartFileGuard::new(part_path.clone());
-                    match stream_to_file(response, &part_path).await {
+                    let stream_outcome =
+                        stream_to_file(response, &part_path)
+                            .await
+                            .and_then(|bytes| {
+                                if bytes == 0 {
+                                    anyhow::bail!("server returned an empty 0-byte response body");
+                                }
+                                if let Some(expected) = expected_len.filter(|&n| n > 0) {
+                                    if bytes < expected {
+                                        anyhow::bail!(
+                                            "truncated download: received {} of {} bytes",
+                                            bytes,
+                                            expected
+                                        );
+                                    }
+                                }
+                                Ok(bytes)
+                            });
+                    match stream_outcome {
                         Ok(bytes) => {
-                            if dest.exists() {
-                                std::fs::remove_file(dest)?;
+                            let rename_res = std::fs::rename(&part_path, dest).or_else(|e| {
+                                if dest.exists() {
+                                    std::fs::remove_file(dest)?;
+                                    std::fs::rename(&part_path, dest)
+                                } else {
+                                    Err(e)
+                                }
+                            });
+                            match rename_res {
+                                Ok(()) => {
+                                    part_guard.disarm();
+                                    info!(dest = ?dest, bytes = bytes, "Download complete");
+                                    return Ok(());
+                                }
+                                Err(e) => {
+                                    drop(part_guard);
+                                    warn!(
+                                        dest = ?dest,
+                                        error = %e,
+                                        attempt = attempt,
+                                        "Could not finalize downloaded file — retrying"
+                                    );
+                                    last_error = Some(anyhow::anyhow!(
+                                        "Failed to finalize download {}: {}",
+                                        dest.display(),
+                                        e
+                                    ));
+                                    if attempt < max_attempts {
+                                        let delay = base_delay * 2u32.pow(attempt - 1);
+                                        tokio::time::sleep(delay).await;
+                                    }
+                                    continue;
+                                }
                             }
-                            std::fs::rename(&part_path, dest)?;
-                            part_guard.disarm();
-                            info!(dest = ?dest, bytes = bytes, "Download complete");
-                            return Ok(());
                         }
                         Err(e) => {
                             let bytes_written =
@@ -269,7 +337,11 @@ pub async fn download_file_with_options(
 
                 if status == reqwest::StatusCode::FORBIDDEN
                     || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || status.is_server_error()
                 {
+                    if status.is_server_error() {
+                        use_http1_fallback = true;
+                    }
                     last_error = Some(anyhow::anyhow!(
                         "Download failed: HTTP {} (x-ratelimit-remaining={:?}, retry-after={:?})",
                         status.as_u16(),
@@ -279,7 +351,7 @@ pub async fn download_file_with_options(
 
                     if attempt < max_attempts {
                         let delay = base_delay * 2u32.pow(attempt - 1);
-                        warn!(delay = ?delay, "Retrying download after rate-limit backoff");
+                        warn!(delay = ?delay, "Retrying download after transient HTTP failure");
                         tokio::time::sleep(delay).await;
                         continue;
                     }
