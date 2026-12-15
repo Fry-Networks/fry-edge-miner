@@ -116,41 +116,41 @@ fn kill_orphans_under(images: &[&str], roots: &[PathBuf], when: &str) {
     }
     #[cfg(windows)]
     {
-    if roots.is_empty() {
-        warn!(when, "Could not resolve FEM's own directories — skipping the orphan sweep rather than killing by image name");
-        return;
-    }
-    let listing = match crate::supervisor::platform::command("powershell")
-        .args(["-NoProfile", "-Command", &process_listing_script(images)])
-        .output_bounded(crate::supervisor::platform::PROBE_TIMEOUT)
-    {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
-        Err(e) => {
-            warn!(when, error = %e, "Orphan cleanup could not enumerate processes — continuing");
+        if roots.is_empty() {
+            warn!(when, "Could not resolve FEM's own directories — skipping the orphan sweep rather than killing by image name");
             return;
         }
-    };
-    let pids = select_orphan_pids(&listing, roots);
-    if pids.is_empty() {
-        info!(when, "No orphaned partner process of FEM's own was running");
-        return;
-    }
-    for pid in pids {
-        let pid_arg = pid.to_string();
-        match crate::supervisor::platform::command("taskkill")
-            .args(["/PID", &pid_arg, "/T", "/F"])
+        let listing = match crate::supervisor::platform::command("powershell")
+            .args(["-NoProfile", "-Command", &process_listing_script(images)])
             .output_bounded(crate::supervisor::platform::PROBE_TIMEOUT)
         {
-            Ok(o) if o.status.success() => info!(when, pid, "Killed orphaned partner process"),
-            Ok(o) => info!(
-                when,
-                pid,
-                code = o.status.code(),
-                "Orphaned partner process was already gone"
-            ),
-            Err(e) => warn!(when, pid, error = %e, "Orphan cleanup could not run — continuing"),
+            Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
+            Err(e) => {
+                warn!(when, error = %e, "Orphan cleanup could not enumerate processes — continuing");
+                return;
+            }
+        };
+        let pids = select_orphan_pids(&listing, roots);
+        if pids.is_empty() {
+            info!(when, "No orphaned partner process of FEM's own was running");
+            return;
         }
-    }
+        for pid in pids {
+            let pid_arg = pid.to_string();
+            match crate::supervisor::platform::command("taskkill")
+                .args(["/PID", &pid_arg, "/T", "/F"])
+                .output_bounded(crate::supervisor::platform::PROBE_TIMEOUT)
+            {
+                Ok(o) if o.status.success() => info!(when, pid, "Killed orphaned partner process"),
+                Ok(o) => info!(
+                    when,
+                    pid,
+                    code = o.status.code(),
+                    "Orphaned partner process was already gone"
+                ),
+                Err(e) => warn!(when, pid, error = %e, "Orphan cleanup could not run — continuing"),
+            }
+        }
     }
 }
 
@@ -571,17 +571,17 @@ pub fn probe_msi_ownership() -> MsiProbe {
     }
     #[cfg(windows)]
     {
-    // Raw string: the registry paths are full of backslashes and this is the
-    // one place an escaping slip would silently query nothing and then be
-    // reported as "no MSI installed".
-    let script = r"Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'Fry Edge Miner*' } | Select-Object DisplayName,Publisher,UninstallString | ConvertTo-Json -Compress";
-    match crate::supervisor::platform::command("powershell")
-        .args(["-NoProfile", "-Command", script])
-        .output_bounded(MSI_PROBE_TIMEOUT)
-    {
-        Ok(out) => msi_probe_outcome(out.status.code(), &String::from_utf8_lossy(&out.stdout)),
-        Err(e) => MsiProbe::Inconclusive(format!("the MSI check could not run: {e}")),
-    }
+        // Raw string: the registry paths are full of backslashes and this is the
+        // one place an escaping slip would silently query nothing and then be
+        // reported as "no MSI installed".
+        let script = r"Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'Fry Edge Miner*' } | Select-Object DisplayName,Publisher,UninstallString | ConvertTo-Json -Compress";
+        match crate::supervisor::platform::command("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .output_bounded(MSI_PROBE_TIMEOUT)
+        {
+            Ok(out) => msi_probe_outcome(out.status.code(), &String::from_utf8_lossy(&out.stdout)),
+            Err(e) => MsiProbe::Inconclusive(format!("the MSI check could not run: {e}")),
+        }
     }
 }
 

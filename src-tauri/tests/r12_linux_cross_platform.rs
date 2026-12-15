@@ -451,9 +451,7 @@ async fn r12_dry_run_poc_sends_zero_http_puts_to_backend() {
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(
         config_dir.join("fem_config.json"),
-        format!(
-            r#"{{"miner_key":"FEM-DRYRUN-MOCK-KEY","api_base_url":"http://{mock_addr}"}}"#
-        ),
+        format!(r#"{{"miner_key":"FEM-DRYRUN-MOCK-KEY","api_base_url":"http://{mock_addr}"}}"#),
     )
     .unwrap();
 
@@ -472,7 +470,14 @@ async fn r12_dry_run_poc_sends_zero_http_puts_to_backend() {
     // Wait for first dry-run PoC tick to complete.
     let mut ticked = false;
     for _ in 0..40 {
-        if app.state.reporting_status.read().unwrap().last_tick_at.is_some() {
+        if app
+            .state
+            .reporting_status
+            .read()
+            .unwrap()
+            .last_tick_at
+            .is_some()
+        {
             ticked = true;
             break;
         }

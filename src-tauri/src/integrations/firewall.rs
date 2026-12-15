@@ -192,78 +192,78 @@ pub fn ensure_program_rules(
     }
     #[cfg(windows)]
     {
-    let program_str = program.to_string_lossy().to_string();
-    if let Some(existing) = current_rule_program(rule_name) {
-        if existing == program_str.to_lowercase() {
-            info!(
-                rule = rule_name,
-                "Firewall rule already matches binary path"
-            );
-            return Ok(());
+        let program_str = program.to_string_lossy().to_string();
+        if let Some(existing) = current_rule_program(rule_name) {
+            if existing == program_str.to_lowercase() {
+                info!(
+                    rule = rule_name,
+                    "Firewall rule already matches binary path"
+                );
+                return Ok(());
+            }
+            info!(rule = rule_name, old = %existing, new = %program_str, "Firewall rule path is stale — refreshing");
+        } else {
+            info!(rule = rule_name, program = %program_str, "Firewall rule missing — creating");
         }
-        info!(rule = rule_name, old = %existing, new = %program_str, "Firewall rule path is stale — refreshing");
-    } else {
-        info!(rule = rule_name, program = %program_str, "Firewall rule missing — creating");
-    }
 
-    let log_dir = dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("FryEdgeMiner")
-        .join("logs");
-    let _ = std::fs::create_dir_all(&log_dir);
-    let transcript = log_dir.join(format!("firewall-{}.log", chrono::Utc::now().timestamp()));
+        let log_dir = dirs::data_local_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("FryEdgeMiner")
+            .join("logs");
+        let _ = std::fs::create_dir_all(&log_dir);
+        let transcript = log_dir.join(format!("firewall-{}.log", chrono::Utc::now().timestamp()));
 
-    let (_inner, outer) = build_ensure_program_rules_scripts(
-        rule_name,
-        &program_str,
-        &transcript.display().to_string(),
-    );
+        let (_inner, outer) = build_ensure_program_rules_scripts(
+            rule_name,
+            &program_str,
+            &transcript.display().to_string(),
+        );
 
-    // B3: the prompt goes through the elevation gate, so FEM never raises UAC
-    // on its own — an Automatic trigger is refused before the shot is fired,
-    // and a UserClick gets exactly one attempt per target per process run. The
-    // attempt key carries the target so a genuinely NEW binary path re-arms
-    // that one attempt instead of being silently suppressed.
-    let attempt_key = format!("{rule_name}|{}", program_str.to_lowercase());
-    let outcome = crate::elevation_gate::run_elevated(purpose, &attempt_key, trigger, || {
-        // UAC_ANSWER_TIMEOUT, not PROBE_TIMEOUT: this blocks on a HUMAN
-        // answering a consent dialog, which the 20 s probe budget cannot cover.
-        let out = crate::supervisor::platform::command("powershell")
-            .args(["-NoProfile", "-Command", &outer])
-            .output_bounded(crate::supervisor::platform::UAC_ANSWER_TIMEOUT)?;
-        if out.status.success() {
-            info!(rule = rule_name, transcript = %transcript.display(), "Firewall rules reconciled");
-            return Ok(());
+        // B3: the prompt goes through the elevation gate, so FEM never raises UAC
+        // on its own — an Automatic trigger is refused before the shot is fired,
+        // and a UserClick gets exactly one attempt per target per process run. The
+        // attempt key carries the target so a genuinely NEW binary path re-arms
+        // that one attempt instead of being silently suppressed.
+        let attempt_key = format!("{rule_name}|{}", program_str.to_lowercase());
+        let outcome = crate::elevation_gate::run_elevated(purpose, &attempt_key, trigger, || {
+            // UAC_ANSWER_TIMEOUT, not PROBE_TIMEOUT: this blocks on a HUMAN
+            // answering a consent dialog, which the 20 s probe budget cannot cover.
+            let out = crate::supervisor::platform::command("powershell")
+                .args(["-NoProfile", "-Command", &outer])
+                .output_bounded(crate::supervisor::platform::UAC_ANSWER_TIMEOUT)?;
+            if out.status.success() {
+                info!(rule = rule_name, transcript = %transcript.display(), "Firewall rules reconciled");
+                return Ok(());
+            }
+            // 1223 = UAC declined. Reported as PermissionDenied so the gate
+            // recognises a decline and shows the approval message rather than a
+            // raw exit code.
+            if crate::elevation_gate::is_declined(out.status.code(), None) {
+                return Err(anyhow::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "firewall rule creation declined (exit {:?})",
+                        out.status.code()
+                    ),
+                )));
+            }
+            anyhow::bail!(
+                "firewall rule creation failed (exit {:?})",
+                out.status.code()
+            )
+        });
+
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(skipped) => {
+                warn!(
+                    rule = rule_name,
+                    reason = %skipped,
+                    "Firewall rules not reconciled — continuing without them"
+                );
+                anyhow::bail!("{skipped}")
+            }
         }
-        // 1223 = UAC declined. Reported as PermissionDenied so the gate
-        // recognises a decline and shows the approval message rather than a
-        // raw exit code.
-        if crate::elevation_gate::is_declined(out.status.code(), None) {
-            return Err(anyhow::Error::new(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "firewall rule creation declined (exit {:?})",
-                    out.status.code()
-                ),
-            )));
-        }
-        anyhow::bail!(
-            "firewall rule creation failed (exit {:?})",
-            out.status.code()
-        )
-    });
-
-    match outcome {
-        Ok(()) => Ok(()),
-        Err(skipped) => {
-            warn!(
-                rule = rule_name,
-                reason = %skipped,
-                "Firewall rules not reconciled — continuing without them"
-            );
-            anyhow::bail!("{skipped}")
-        }
-    }
     }
 }
 
@@ -280,28 +280,30 @@ pub fn delete_rules(
     }
     #[cfg(windows)]
     {
-    if current_rule_program(rule_name).is_none() {
-        return;
-    }
-    let name_arg = ps_quote(&format!("name={rule_name}"));
-    let outer = format!(
+        if current_rule_program(rule_name).is_none() {
+            return;
+        }
+        let name_arg = ps_quote(&format!("name={rule_name}"));
+        let outer = format!(
         "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath netsh -ArgumentList 'advfirewall','firewall','delete','rule',{name_arg} -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($null -eq $p) {{ exit 3 }}; exit $p.ExitCode }} catch {{ exit 2 }}"
     );
-    let attempt_key = format!("delete|{rule_name}");
-    let outcome = crate::elevation_gate::run_elevated(purpose, &attempt_key, trigger, || {
-        // Same human-answer budget as the create path.
-        let o = crate::supervisor::platform::command("powershell")
-            .args(["-NoProfile", "-Command", &outer])
-            .output_bounded(crate::supervisor::platform::UAC_ANSWER_TIMEOUT)?;
-        if o.status.success() {
-            return Ok(());
+        let attempt_key = format!("delete|{rule_name}");
+        let outcome = crate::elevation_gate::run_elevated(purpose, &attempt_key, trigger, || {
+            // Same human-answer budget as the create path.
+            let o = crate::supervisor::platform::command("powershell")
+                .args(["-NoProfile", "-Command", &outer])
+                .output_bounded(crate::supervisor::platform::UAC_ANSWER_TIMEOUT)?;
+            if o.status.success() {
+                return Ok(());
+            }
+            anyhow::bail!("firewall rule delete failed (exit {:?})", o.status.code())
+        });
+        match outcome {
+            Ok(()) => info!(rule = rule_name, "Firewall rules deleted"),
+            Err(skipped) => {
+                warn!(rule = rule_name, reason = %skipped, "Firewall rule delete skipped")
+            }
         }
-        anyhow::bail!("firewall rule delete failed (exit {:?})", o.status.code())
-    });
-    match outcome {
-        Ok(()) => info!(rule = rule_name, "Firewall rules deleted"),
-        Err(skipped) => warn!(rule = rule_name, reason = %skipped, "Firewall rule delete skipped"),
-    }
     }
 }
 
@@ -750,34 +752,34 @@ pub fn verify_program_rules(rule_name: &str, program: &str) -> (RuleVerdict, Rul
     }
     #[cfg(windows)]
     {
-    let ps_listing = rule_listing(rule_name);
-    let ps_named = (
-        rule_verdict(ps_listing.as_deref(), program),
-        outbound_rule_verdict(ps_listing.as_deref(), program),
-    );
-    if ps_named.0 == RuleVerdict::Admitted && ps_named.1 == RuleVerdict::Admitted {
-        return (RuleVerdict::Admitted, RuleVerdict::Admitted);
-    }
-
-    let ps_by_prog = rule_listing_by_program(program).map(|listing| {
-        (
-            rule_verdict(Some(&listing), program),
-            outbound_rule_verdict(Some(&listing), program),
-        )
-    });
-
-    combine_program_rule_verdicts(ps_named, ps_by_prog, || {
-        let named_out = netsh_show_rule(&format!("name={rule_name}"))?;
-        let (nin, nout) = netsh_rule_verdicts(&named_out, program);
-        if nin == RuleVerdict::Admitted && nout == RuleVerdict::Admitted {
-            return Some((RuleVerdict::Admitted, RuleVerdict::Admitted));
+        let ps_listing = rule_listing(rule_name);
+        let ps_named = (
+            rule_verdict(ps_listing.as_deref(), program),
+            outbound_rule_verdict(ps_listing.as_deref(), program),
+        );
+        if ps_named.0 == RuleVerdict::Admitted && ps_named.1 == RuleVerdict::Admitted {
+            return (RuleVerdict::Admitted, RuleVerdict::Admitted);
         }
-        if let Some(all_out) = netsh_show_rule("name=all") {
-            let (ain, aout) = netsh_rule_verdicts(&all_out, program);
-            return Some((ain, aout));
-        }
-        Some((nin, nout))
-    })
+
+        let ps_by_prog = rule_listing_by_program(program).map(|listing| {
+            (
+                rule_verdict(Some(&listing), program),
+                outbound_rule_verdict(Some(&listing), program),
+            )
+        });
+
+        combine_program_rule_verdicts(ps_named, ps_by_prog, || {
+            let named_out = netsh_show_rule(&format!("name={rule_name}"))?;
+            let (nin, nout) = netsh_rule_verdicts(&named_out, program);
+            if nin == RuleVerdict::Admitted && nout == RuleVerdict::Admitted {
+                return Some((RuleVerdict::Admitted, RuleVerdict::Admitted));
+            }
+            if let Some(all_out) = netsh_show_rule("name=all") {
+                let (ain, aout) = netsh_rule_verdicts(&all_out, program);
+                return Some((ain, aout));
+            }
+            Some((nin, nout))
+        })
     }
 }
 

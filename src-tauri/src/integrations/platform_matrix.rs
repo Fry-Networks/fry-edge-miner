@@ -172,8 +172,9 @@ pub fn partner_capability(id: &str, os: TargetOs, arch: TargetArch) -> PartnerSu
             asset_hint: "titan-edge-windows-amd64.zip".to_string(),
         },
         ("titan", _, _) => PartnerSupport::Unsupported {
-            reason: "Titan Network: Linux binary packaging pending; Windows-only installer currently."
-                .to_string(),
+            reason:
+                "Titan Network: Linux binary packaging pending; Windows-only installer currently."
+                    .to_string(),
         },
 
         // --- Storj (`storagenode`): installer currently matches storagenode_windows_amd64.zip only ---
@@ -192,8 +193,9 @@ pub fn partner_capability(id: &str, os: TargetOs, arch: TargetArch) -> PartnerSu
             asset_hint: "iag-cli-windows.exe".to_string(),
         },
         ("iagon", _, _) => PartnerSupport::Unsupported {
-            reason: "Iagon Storage: Linux binary packaging pending; Windows-only installer currently."
-                .to_string(),
+            reason:
+                "Iagon Storage: Linux binary packaging pending; Windows-only installer currently."
+                    .to_string(),
         },
 
         // --- Docker-managed partners ---
@@ -234,8 +236,9 @@ pub fn partner_capability(id: &str, os: TargetOs, arch: TargetArch) -> PartnerSu
             platform_tag: "linux/arm64".to_string(),
         },
         ("sentinel", TargetOs::Linux, TargetArch::Armv7) => PartnerSupport::Unsupported {
-            reason: "Sentinel dVPN container requires a 64-bit platform (linux/amd64 or linux/arm64)."
-                .to_string(),
+            reason:
+                "Sentinel dVPN container requires a 64-bit platform (linux/amd64 or linux/arm64)."
+                    .to_string(),
         },
 
         // --- Fallback ---

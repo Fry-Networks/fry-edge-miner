@@ -139,7 +139,10 @@ fn r6_utc_midnight_boundary_pins_slot_to_build_utc_day() {
     let day2 = cache.load("2026-12-16").unwrap();
     assert_eq!(day1.len(), 1);
     assert_eq!(day1[0].slot_number, 143);
-    assert!(day2.is_empty(), "slot 143 must never spill into next UTC day");
+    assert!(
+        day2.is_empty(),
+        "slot 143 must never spill into next UTC day"
+    );
 }
 
 #[test]

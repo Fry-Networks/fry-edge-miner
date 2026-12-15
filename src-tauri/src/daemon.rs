@@ -229,7 +229,8 @@ pub fn init_daemon_app(cfg: &DaemonConfig) -> anyhow::Result<DaemonApp> {
             .ok()
             .and_then(|e| e.parent().map(|d| d.to_path_buf()))
             .unwrap_or_default();
-        if let Err(err) = crate::storage_location::validate_pure_for_platform(custom_dir, &install_dir)
+        if let Err(err) =
+            crate::storage_location::validate_pure_for_platform(custom_dir, &install_dir)
         {
             warn!(
                 path = custom_dir.as_str(),
@@ -337,7 +338,10 @@ pub fn build_router(app: DaemonApp) -> Router {
         .route("/api/capabilities", get(handle_capabilities))
         .route("/api/config", get(handle_config))
         .route("/api/integrations", get(handle_integrations))
-        .route("/api/integrations/{id}/toggle", post(handle_toggle_integration))
+        .route(
+            "/api/integrations/{id}/toggle",
+            post(handle_toggle_integration),
+        )
         .route("/api/poc/slots", get(handle_poc_slots))
         .route("/api/reporting", get(handle_reporting))
         .route("/ws", get(handle_ws))
@@ -1022,9 +1026,12 @@ pub fn spawn_poc_loop(app: DaemonApp) -> tokio::task::JoinHandle<()> {
             }
 
             // Refresh /versions/FEM?platform=linux
-            if let Ok(info) =
-                crate::api::versions::check_version(&app.state.api_client, "FEM", std::env::consts::OS)
-                    .await
+            if let Ok(info) = crate::api::versions::check_version(
+                &app.state.api_client,
+                "FEM",
+                std::env::consts::OS,
+            )
+            .await
             {
                 if let Some(br) = info
                     .base_reward
@@ -1035,7 +1042,8 @@ pub fn spawn_poc_loop(app: DaemonApp) -> tokio::task::JoinHandle<()> {
                         .cached_base_reward
                         .store(br.to_bits(), Ordering::Relaxed);
                 }
-                if let Some(rc) = crate::commands::rewards::build_reward_config_from_version(&info) {
+                if let Some(rc) = crate::commands::rewards::build_reward_config_from_version(&info)
+                {
                     if let Ok(mut guard) = app.state.cached_reward_config.write() {
                         *guard = Some(rc);
                     }
