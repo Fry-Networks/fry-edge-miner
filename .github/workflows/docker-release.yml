@@ -1,0 +1,107 @@
+name: Publish Multi-Arch Docker Image (GHCR)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.4.48)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  docker-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate tag and derive version
+        id: tag
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag '${TAG}': expected ^v[0-9]+\\.[0-9]+\\.[0-9]+$" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+
+      - name: Verify tauri.conf.json version parity
+        shell: bash
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAURI_VERSION="$(jq -er '.version' src-tauri/tauri.conf.json)"
+          if [[ "${TAURI_VERSION}" != "${VERSION}" ]]; then
+            echo "Version mismatch: src-tauri/tauri.conf.json has '${TAURI_VERSION}', expected '${VERSION}'" >&2
+            exit 1
+          fi
+
+      - name: Download and verify frynode release binaries
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/frynode
+          gh release download "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --dir dist/frynode \
+            --pattern "frynode-linux-amd64" \
+            --pattern "frynode-linux-arm64" \
+            --pattern "frynode-linux-armv7" \
+            --pattern "SHA256SUMS"
+          cd dist/frynode
+          [[ -f SHA256SUMS ]] || { echo "Missing SHA256SUMS asset" >&2; exit 1; }
+          for bin in frynode-linux-amd64 frynode-linux-arm64 frynode-linux-armv7; do
+            [[ -f "${bin}" ]] || { echo "Missing downloaded binary: ${bin}" >&2; exit 1; }
+            entries="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?(\./)?${bin}$" SHA256SUMS || true)"
+            count="$(printf '%s\n' "${entries}" | grep -c . || true)"
+            if [[ "${count}" -ne 1 ]]; then
+              echo "Expected exactly 1 SHA256SUMS entry for ${bin}, found ${count}" >&2
+              exit 1
+            fi
+            printf '%s\n' "${entries}" | sha256sum -c --strict -
+          done
+          rm -f SHA256SUMS
+          chmod 0755 frynode-linux-amd64 frynode-linux-arm64 frynode-linux-armv7
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/fry-networks/fry-edge-miner:${{ steps.tag.outputs.version }}
+            ghcr.io/fry-networks/fry-edge-miner:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/fry-networks/fry-edge-miner
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
