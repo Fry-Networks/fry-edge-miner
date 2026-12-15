@@ -5,6 +5,7 @@ use std::path::PathBuf;
 /// Export a debug bundle (recent logs + scrubbed system info) to a chosen path.
 ///
 /// Returns the path where the bundle was written.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn export_debug_bundle(
     destination: Option<String>,
@@ -101,6 +102,7 @@ pub async fn export_debug_bundle(
 /// Entries are sorted so a bundle is reproducible; `read_dir` order is not
 /// guaranteed. Unreadable directories yield nothing rather than failing the
 /// export — a partial bundle beats no bundle when someone is reporting a bug.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn bundle_entries(root: &std::path::Path) -> Vec<(PathBuf, String)> {
     let mut out: Vec<(PathBuf, String)> = Vec::new();
     if !root.exists() {
@@ -148,6 +150,7 @@ fn bundle_entries(root: &std::path::Path) -> Vec<(PathBuf, String)> {
 
 /// Timestamp for the default bundle filename, so repeated exports don't
 /// overwrite each other.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn bundle_stamp() -> String {
     chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
 }
@@ -370,6 +373,7 @@ pub struct DebugLogInfo {
     pub enabled: bool,
 }
 
+#[cfg(feature = "desktop")]
 fn resolve_debug_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     use tauri::Manager;
     let log_dir = app
@@ -379,6 +383,7 @@ fn resolve_debug_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, Strin
     Ok(crate::logging::debug_sink::debug_log_dir(&log_dir))
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn get_debug_log_path(app: tauri::AppHandle) -> Result<DebugLogInfo, String> {
     Ok(DebugLogInfo {
@@ -393,6 +398,7 @@ pub async fn get_debug_log_path(app: tauri::AppHandle) -> Result<DebugLogInfo, S
 /// immediately; persistence only decides what happens after the next restart.
 /// If the write fails the runtime state is rolled back, so what the UI reports
 /// and what the process is doing cannot drift apart.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn toggle_debug_logging(
     app: tauri::AppHandle,

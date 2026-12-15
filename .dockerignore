@@ -1,0 +1,14 @@
+.git
+node_modules
+target
+src-tauri/target
+dist/native
+dist/assets
+dist/index.html
+!dist/frynode
+!dist/frynode/**
+playwright-report
+test-results
+playwright/.cache
+*.log
+*.bak*

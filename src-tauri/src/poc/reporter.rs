@@ -142,8 +142,20 @@ pub fn build_poc_doc(
     registry: &IntegrationRegistry,
     health_map: &HashMap<String, HealthStatus>,
 ) -> ApiPocHardwareDoc {
+    build_poc_doc_at(miner_key, registry, health_map, Utc::now())
+}
+
+/// Timestamp-explicit variant of [`build_poc_doc`] so callers (PoC tick loop)
+/// can stamp slot number and local cache UTC date from the exact same `Utc`
+/// instant without midnight-boundary skew across retry sleeps.
+pub fn build_poc_doc_at(
+    miner_key: &str,
+    registry: &IntegrationRegistry,
+    health_map: &HashMap<String, HealthStatus>,
+    at: chrono::DateTime<Utc>,
+) -> ApiPocHardwareDoc {
     let gates = check_gates(registry);
-    let slot_number = current_slot_number();
+    let slot_number = slot_number_for(at);
 
     let mut integrations = HashMap::new();
     for integration in registry.list() {
@@ -236,13 +248,14 @@ pub fn build_poc_doc(
     }
 }
 
-/// R39: Classified verdict for a PoC hardware PUT response.
+/// R39 + R6: Classified verdict for a PoC hardware PUT response.
 /// Local PoC slot cache (`1..144`) may ONLY be appended when `accepted == true`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PocSubmitVerdict {
     pub accepted: bool,
     pub unregistered_key: bool,
     pub unregistered_key_reason: Option<String>,
+    pub rejection_reason: Option<String>,
 }
 
 fn body_indicates_unregistered_key(body: &str) -> Option<String> {
@@ -325,8 +338,63 @@ pub fn is_unregistered_key_error(err: &ApiError) -> Option<String> {
     }
 }
 
-/// R39: Classify a PoC submission outcome (`Result<String, ApiError>`).
-/// Only a 2xx response without `registered: false` / `UNREGISTERED_KEY` is accepted.
+/// R6 + M2: Check whether a 2xx response body rejects the PoC submission:
+/// - HTML error/WAF/CDN/captive-portal pages (`<...`),
+/// - JSON `{"ok":false}`, `{"accepted":false}`, `{"success":false}`,
+/// - JSON `{"status":"rejected"|"error"|"failed"|"denied"}`,
+/// - JSON with a non-null, non-empty, non-false `"error"` field.
+fn body_indicates_rejection(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('<') {
+        return Some("unexpected HTML response body on PoC submission".to_string());
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return None;
+    };
+    let extract_detail = |fallback: &str| -> String {
+        for key in ["detail", "message", "reason", "error", "status"] {
+            if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return t.to_string();
+                }
+            }
+        }
+        fallback.to_string()
+    };
+
+    if val.get("ok").and_then(|v| v.as_bool()) == Some(false)
+        || val.get("accepted").and_then(|v| v.as_bool()) == Some(false)
+        || val.get("success").and_then(|v| v.as_bool()) == Some(false)
+    {
+        return Some(extract_detail("PoC submission rejected by server"));
+    }
+    if let Some(status) = val.get("status").and_then(|v| v.as_str()) {
+        let lower = status.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "error" | "rejected" | "failed" | "denied") {
+            return Some(extract_detail(&format!("PoC status={lower}")));
+        }
+    }
+    if let Some(err_val) = val.get("error") {
+        let has_err = match err_val {
+            serde_json::Value::Null => false,
+            serde_json::Value::Bool(b) => *b,
+            serde_json::Value::String(s) => !s.trim().is_empty(),
+            _ => true,
+        };
+        if has_err {
+            return Some(extract_detail(&format!("server error: {err_val}")));
+        }
+    }
+    None
+}
+
+/// R39 + R6: Classify a PoC submission outcome (`Result<String, ApiError>`).
+/// Only a 2xx response without `registered: false` / `UNREGISTERED_KEY` and
+/// without explicit JSON/HTML rejection is accepted.
 pub fn classify_poc_response(result: &Result<String, ApiError>) -> PocSubmitVerdict {
     match result {
         Ok(body) => {
@@ -334,13 +402,22 @@ pub fn classify_poc_response(result: &Result<String, ApiError>) -> PocSubmitVerd
                 PocSubmitVerdict {
                     accepted: false,
                     unregistered_key: true,
-                    unregistered_key_reason: Some(reason),
+                    unregistered_key_reason: Some(reason.clone()),
+                    rejection_reason: Some(reason),
+                }
+            } else if let Some(reason) = body_indicates_rejection(body) {
+                PocSubmitVerdict {
+                    accepted: false,
+                    unregistered_key: false,
+                    unregistered_key_reason: None,
+                    rejection_reason: Some(reason),
                 }
             } else {
                 PocSubmitVerdict {
                     accepted: true,
                     unregistered_key: false,
                     unregistered_key_reason: None,
+                    rejection_reason: None,
                 }
             }
         }
@@ -349,31 +426,61 @@ pub fn classify_poc_response(result: &Result<String, ApiError>) -> PocSubmitVerd
                 PocSubmitVerdict {
                     accepted: false,
                     unregistered_key: true,
-                    unregistered_key_reason: Some(reason),
+                    unregistered_key_reason: Some(reason.clone()),
+                    rejection_reason: Some(reason),
                 }
             } else {
                 PocSubmitVerdict {
                     accepted: false,
                     unregistered_key: false,
                     unregistered_key_reason: None,
+                    rejection_reason: Some(err.to_string()),
                 }
             }
         }
     }
 }
 
-/// R39: Append a PoC slot to the local cache ONLY when the backend accepted it.
+/// R39 + R6: Append a PoC slot to the local cache ONLY when the backend accepted it.
 /// Returns `Ok(true)` if appended, `Ok(false)` if suppressed due to rejection/unregistered key.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn record_poc_slot_if_accepted(
     cache: &crate::poc::cache::PocCache,
+    slot: &ApiPocSlot,
+    verdict: &PocSubmitVerdict,
+) -> anyhow::Result<bool> {
+    record_poc_slot_if_accepted_at(cache, Utc::now(), slot, verdict)
+}
+
+/// R6: Timestamp-pinned variant of [`record_poc_slot_if_accepted`] so a slot
+/// built before UTC midnight lands in its own UTC day file even if a 5s retry
+/// finishes after 00:00:00 UTC.
+pub fn record_poc_slot_if_accepted_at(
+    cache: &crate::poc::cache::PocCache,
+    at: chrono::DateTime<Utc>,
     slot: &ApiPocSlot,
     verdict: &PocSubmitVerdict,
 ) -> anyhow::Result<bool> {
     if !verdict.accepted {
         return Ok(false);
     }
-    cache.append(slot)?;
+    cache.append_at(at, slot)?;
     Ok(true)
+}
+
+/// R6: Classify a backlog-retry PUT response and append to the local UTC cache
+/// for `date` ONLY when the backend accepted it.
+pub fn record_backlog_slot_if_accepted(
+    cache: &crate::poc::cache::PocCache,
+    date: &str,
+    slot: &ApiPocSlot,
+    result: &Result<String, ApiError>,
+) -> anyhow::Result<PocSubmitVerdict> {
+    let verdict = classify_poc_response(result);
+    if verdict.accepted {
+        cache.append_for_date(date, slot)?;
+    }
+    Ok(verdict)
 }
 
 /// Submit PoC data to hardwareapi

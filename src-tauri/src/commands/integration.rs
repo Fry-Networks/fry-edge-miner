@@ -1,10 +1,13 @@
-use crate::integrations::{HealthStatus, IntegrationStatus, LifecycleState};
+#[cfg(feature = "desktop")]
+use crate::integrations::IntegrationStatus;
+use crate::integrations::{HealthStatus, LifecycleState};
 use std::time::Duration;
 
 /// Sentinel returned when Pawns.app is enabled without a recorded consent. The
 /// frontend matches this exact string to open the consent dialog instead of
 /// showing a raw error, so it must stay stable (mirrored in
 /// `src/lib/consentDialog.ts`).
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 const PAWNS_CONSENT_REQUIRED: &str = "PAWNS_CONSENT_REQUIRED";
 
 /// Upper bound on any single step of `toggle_integration` (the LAN pre-check,
@@ -18,6 +21,7 @@ const PAWNS_CONSENT_REQUIRED: &str = "PAWNS_CONSENT_REQUIRED";
 /// Generous on purpose (SpaceAcres' own install waits up to 120s for its
 /// installer, mirrored by callers who need more room than this step-level
 /// guard), so this is deliberately a large ceiling, not a tight one.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 const TOGGLE_STEP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// An INSTALL is not a step of that shape. It downloads a partner release over
@@ -27,17 +31,20 @@ const TOGGLE_STEP_TIMEOUT: Duration = Duration::from_secs(60);
 /// link or a slow disk had the install cancelled mid-flight and it could never
 /// complete FROM THE CARD, even though the unbounded boot-time path installed
 /// the very same partner successfully.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 const INSTALL_STEP_TIMEOUT: Duration = crate::supervisor::platform::LONG_TIMEOUT;
 
 /// Turn a `tokio::time::timeout` miss into the same shape of error string the
 /// surrounding code already uses for a normal `Err`, so a stall and a real
 /// failure look identical to the caller and to `last_integration_error`.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn timeout_message(step: &str, id: &str) -> String {
     timeout_message_with(step, id, TOGGLE_STEP_TIMEOUT)
 }
 
 /// The same message against an explicit bound, so a step with its own deadline
 /// reports the deadline it was actually held to.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn timeout_message_with(step: &str, id: &str, bound: Duration) -> String {
     format!(
         "{id}: {step} did not finish within {}s and was aborted rather than left to hang. Try again.",
@@ -48,8 +55,10 @@ fn timeout_message_with(step: &str, id: &str, bound: Duration) -> String {
 /// One integration's raw row before it is turned into an `IntegrationStatus`:
 /// (id, display name, enabled, version, requires_docker, unavailable_reason).
 /// Named because clippy::type_complexity flags the bare tuple.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 type IntegrationEntry = (String, String, bool, Option<String>, bool, Option<String>);
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn get_integrations(
     state: tauri::State<'_, crate::AppState>,
@@ -171,10 +180,12 @@ pub async fn get_integrations(
 /// is appended instead of hidden. FEM-FryNode's rule stays missing on every
 /// install the gate kept from elevating, and the block used to hide D-C4-2's
 /// notice for that whole time.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn block_line(block: Option<&String>, fryvpn_live: bool) -> Option<String> {
     block.map(|b| crate::integrations::fryvpn::with_heartbeat_shortfall(b.clone(), fryvpn_live))
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn install_integration(
     id: String,
@@ -195,6 +206,7 @@ pub async fn install_integration(
 /// PURE (A5): is this a Diiisco node REJECTION (it did not prove the device
 /// key)? Only that outcome keeps the user's enable intent when the enable
 /// fails; a timeout, a stop or any other failure persists nothing.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn should_persist_rejected_enable(id: &str, err: &anyhow::Error) -> bool {
     id == "diiisco"
         && err
@@ -206,6 +218,7 @@ fn should_persist_rejected_enable(id: &str, err: &anyhow::Error) -> bool {
 /// Diiisco only: its rejection usually arrives after the toggle bound, so in
 /// the UI the enable surfaces as a timeout (the detached start keeps running
 /// and arms the A3 cooldown when it is rejected).
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn should_persist_timed_out_enable(id: &str) -> bool {
     id == "diiisco"
 }
@@ -213,6 +226,7 @@ fn should_persist_timed_out_enable(id: &str) -> bool {
 /// A5: record the enable intent of a rejected Diiisco enable in the config
 /// only. The registry stays as it was, so this session's toggle still reads
 /// off; the next launch restores the intent and tries again.
+#[cfg(feature = "desktop")]
 fn persist_rejected_diiisco_enable(
     state: &tauri::State<'_, crate::AppState>,
     id: &str,
@@ -224,6 +238,7 @@ fn persist_rejected_diiisco_enable(
 }
 
 /// A5: the same, for a Diiisco enable step that hit the toggle timeout.
+#[cfg(feature = "desktop")]
 fn persist_timed_out_diiisco_enable(state: &tauri::State<'_, crate::AppState>, id: &str) {
     if should_persist_timed_out_enable(id) {
         persist_enable_intent(state, id);
@@ -232,6 +247,7 @@ fn persist_timed_out_diiisco_enable(state: &tauri::State<'_, crate::AppState>, i
 
 /// PURE (G2): set the enable intent of `id` in `map` and return what was
 /// there before (`None` = no entry), so a failed enable can put it back.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn apply_enable_intent(
     map: &mut std::collections::HashMap<String, bool>,
     id: &str,
@@ -241,6 +257,7 @@ fn apply_enable_intent(
 
 /// PURE (G2): put the intent of `id` back to what `apply_enable_intent` saw.
 /// Absent before = remove the key; present before = its old value.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn apply_intent_restore(
     map: &mut std::collections::HashMap<String, bool>,
     id: &str,
@@ -264,6 +281,7 @@ fn apply_intent_restore(
 /// PURE (G2): does a failed enable undo its early intent write? Diiisco only,
 /// and only for errors that are NOT a node rejection (a backoff, docker
 /// missing, a plain failure persist nothing; a rejection keeps the intent).
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn should_restore_intent_after_failed_enable(id: &str, err: &anyhow::Error) -> bool {
     id == "diiisco" && !should_persist_rejected_enable(id, err)
 }
@@ -271,6 +289,7 @@ fn should_restore_intent_after_failed_enable(id: &str, err: &anyhow::Error) -> b
 /// G2: persist a Diiisco enable intent BEFORE its install/start step begins,
 /// so an app exit at any time after the click keeps it. Returns what has to
 /// be restored on a generic failure (`None` = nothing was written).
+#[cfg(feature = "desktop")]
 fn persist_early_diiisco_intent(
     state: &tauri::State<'_, crate::AppState>,
     id: &str,
@@ -291,6 +310,7 @@ fn persist_early_diiisco_intent(
 }
 
 /// G2: a generic (non-rejection) enable failure puts the previous intent back.
+#[cfg(feature = "desktop")]
 fn restore_intent_after_failed_enable(
     state: &tauri::State<'_, crate::AppState>,
     id: &str,
@@ -310,6 +330,7 @@ fn restore_intent_after_failed_enable(
     }
 }
 
+#[cfg(feature = "desktop")]
 fn persist_enable_intent(state: &tauri::State<'_, crate::AppState>, id: &str) {
     if let Err(e) = state.config.update(|cfg| {
         cfg.integrations_enabled.insert(id.to_string(), true);
@@ -324,6 +345,7 @@ fn persist_enable_intent(state: &tauri::State<'_, crate::AppState>, id: &str) {
 /// else: `last_integration_error` was never written, so the per-card error
 /// slot stayed empty and - once the next poll cleared the toast - the toggle
 /// simply appeared to flip itself back off with no explanation anywhere.
+#[cfg(feature = "desktop")]
 fn record_enable_error(state: &tauri::State<'_, crate::AppState>, id: &str, msg: &str) {
     if let Ok(mut errs) = state.last_integration_error.write() {
         errs.insert(id.to_string(), Some(msg.to_string()));
@@ -342,6 +364,7 @@ fn record_enable_error(state: &tauri::State<'_, crate::AppState>, id: &str, msg:
 ///
 /// `healthy` stays false for the whole window, so `poc_contribution` remains 0
 /// and the reward model is untouched.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn pending_view(
     enabled: bool,
     pending: bool,
@@ -368,11 +391,13 @@ pub(crate) fn pending_view(
 /// RAII rather than a manual remove: `toggle_integration` has a dozen early
 /// `return Err(...)` paths, and any one of them leaking an entry would pin
 /// that card on "Installing" forever.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 struct PendingGuard<'a> {
     set: &'a std::sync::RwLock<std::collections::HashSet<String>>,
     id: String,
 }
 
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 impl<'a> PendingGuard<'a> {
     fn new(set: &'a std::sync::RwLock<std::collections::HashSet<String>>, id: &str) -> Self {
         if let Ok(mut pending) = set.write() {
@@ -394,6 +419,7 @@ impl Drop for PendingGuard<'_> {
 }
 
 /// PURE: the message for two integrations that cannot run at once.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn mutual_exclusion_conflict(
     id: &str,
     other_id: &str,
@@ -412,12 +438,14 @@ pub(crate) fn mutual_exclusion_conflict(
 /// gate purpose (`docker_manager::run_docker_installer`), not the card's id, so
 /// the enable gesture must re-arm that purpose too, or one Docker attempt
 /// refuses every later Docker enable until FEM restarts.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn rearm_docker_prerequisite(requires_docker: bool) {
     if requires_docker {
         crate::elevation_gate::clear_blocked("docker-desktop");
     }
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn toggle_integration(
     id: String,
@@ -632,6 +660,7 @@ pub async fn toggle_integration(
 /// (F2: uninstalled Olostep would neither reinstall nor surface why). Kills
 /// the partner process, wipes every install artifact, then re-runs
 /// install + start. Currently supported for Olostep (aem) only.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn force_reinstall_integration(
     id: String,

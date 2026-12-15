@@ -1083,10 +1083,11 @@ fn main() {
 
                     if let Some(ref key) = cfg.miner_key {
                         // --- PoC submission (wrapped in {"document": ...}) ---
+                        let tick_at = chrono::Utc::now();
                         let health_map = poc::reporter::compute_health_map(&poc_registry);
                         let doc = {
                             let reg = poc_registry.lock().unwrap();
-                            poc::reporter::build_poc_doc(key, &reg, &health_map)
+                            poc::reporter::build_poc_doc_at(key, &reg, &health_map, tick_at)
                         };
                         let wrapped = api::types::PocDocumentWrapper { document: doc };
                         // B2 + R39: retry once after a short delay (unless clearly
@@ -1099,6 +1100,8 @@ fn main() {
                         if !verdict.accepted && !verdict.unregistered_key {
                             if let Err(ref e) = poc_result {
                                 tracing::warn!(error = %e, "PoC submission failed — retrying once");
+                            } else if let Some(ref reason) = verdict.rejection_reason {
+                                tracing::warn!(reason = %reason, "PoC submission rejected in 2xx response — retrying once");
                             }
                             tokio::time::sleep(Duration::from_secs(5)).await;
                             poc_result = poc_client
@@ -1138,6 +1141,15 @@ fn main() {
                                 st.consecutive_poc_failures =
                                     st.consecutive_poc_failures.saturating_add(1);
                                 tracing::warn!(error = %e, failures = st.consecutive_poc_failures, "PoC submission failed after retry");
+                            } else {
+                                let reason = verdict
+                                    .rejection_reason
+                                    .clone()
+                                    .unwrap_or_else(|| "PoC submission rejected by backend".to_string());
+                                st.last_poc_error = Some(reason.clone());
+                                st.consecutive_poc_failures =
+                                    st.consecutive_poc_failures.saturating_add(1);
+                                tracing::warn!(reason = %reason, failures = st.consecutive_poc_failures, "PoC submission rejected after retry");
                             }
                         }
                         if verdict.accepted && cfg.key_auto_generated_unregistered {
@@ -1231,6 +1243,13 @@ fn main() {
                                     } else if let Err(ref e) = poc_result {
                                         st.last_poc_error = Some(e.to_string());
                                         tracing::warn!(error = %e, "PoC submission still failing after token recovery");
+                                    } else {
+                                        let reason = verdict
+                                            .rejection_reason
+                                            .clone()
+                                            .unwrap_or_else(|| "PoC submission rejected after token recovery".to_string());
+                                        st.last_poc_error = Some(reason.clone());
+                                        tracing::warn!(reason = %reason, "PoC submission still rejected after token recovery");
                                     }
                                 }
                                 if verdict.accepted && cfg.key_auto_generated_unregistered {
@@ -1241,11 +1260,13 @@ fn main() {
                             }
                         }
 
-                        // R39: ONLY record a local PoC slot hit (1..144) when the
-                        // backend actually accepted the PoC submission.
+                        // R39 + R6: ONLY record a local PoC slot hit (1..144) when the
+                        // backend actually accepted the PoC submission, pinned to the
+                        // exact UTC instant the slot was built for.
                         if let Some(slot) = wrapped.document.slots.first() {
-                            if let Err(e) = poc::reporter::record_poc_slot_if_accepted(
+                            if let Err(e) = poc::reporter::record_poc_slot_if_accepted_at(
                                 &poc_cache_loop,
+                                tick_at,
                                 slot,
                                 &verdict,
                             ) {
@@ -1254,7 +1275,7 @@ fn main() {
                         }
 
                         // --- Retry queue: keep transiently failed slots, backfill on recovery ---
-                        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+                        let today = poc::reporter::utc_date_key(tick_at);
                         if !verdict.accepted {
                             if !verdict.unregistered_key {
                                 let slot_number = wrapped
@@ -1262,7 +1283,7 @@ fn main() {
                                     .slots
                                     .first()
                                     .map(|s| s.slot_number)
-                                    .unwrap_or_else(poc::reporter::current_slot_number);
+                                    .unwrap_or_else(|| poc::reporter::slot_number_for(tick_at));
                                 retry_queue.push(&today, slot_number, wrapped.document.clone());
                                 tracing::info!(
                                     queued = retry_queue.len(),
@@ -1276,20 +1297,45 @@ fn main() {
                             if !retry_queue.is_empty() {
                                 let batch = retry_queue.take_batch(&today, 12);
                                 let mut resubmitted = 0usize;
-                                for entry in batch {
+                                let mut batch_iter = batch.into_iter();
+                                while let Some(entry) = batch_iter.next() {
                                     let rewrapped = api::types::PocDocumentWrapper {
                                         document: entry.doc.clone(),
                                     };
-                                    match poc_client
-                                        .put_json(&format!("/PoC/{}/hardware", key), &rewrapped)
-                                        .await
-                                    {
-                                        Ok(()) => resubmitted += 1,
-                                        Err(e) => {
-                                            tracing::warn!(error = %e, slot = entry.slot_number, "Backlog resubmit failed — keeping for next tick");
-                                            retry_queue.requeue(entry);
-                                            break;
+                                    let retry_res = poc_client
+                                        .put_json_text(&format!("/PoC/{}/hardware", key), &rewrapped)
+                                        .await;
+                                    let retry_verdict = if let Some(slot) = entry.doc.slots.first() {
+                                        match poc::reporter::record_backlog_slot_if_accepted(
+                                            &poc_cache_loop,
+                                            &entry.utc_date,
+                                            slot,
+                                            &retry_res,
+                                        ) {
+                                            Ok(v) => v,
+                                            Err(e) => {
+                                                tracing::warn!(error = %e, slot = entry.slot_number, "PoC backlog cache append failed");
+                                                poc::reporter::classify_poc_response(&retry_res)
+                                            }
                                         }
+                                    } else {
+                                        poc::reporter::classify_poc_response(&retry_res)
+                                    };
+                                    if retry_verdict.accepted {
+                                        resubmitted += 1;
+                                    } else {
+                                        tracing::warn!(
+                                            slot = entry.slot_number,
+                                            reason = ?retry_verdict.rejection_reason,
+                                            "Backlog resubmit rejected or failed — keeping remaining batch for next tick"
+                                        );
+                                        if !retry_verdict.unregistered_key {
+                                            retry_queue.requeue(entry);
+                                        }
+                                        for remaining in batch_iter {
+                                            retry_queue.requeue(remaining);
+                                        }
+                                        break;
                                     }
                                 }
                                 if resubmitted > 0 {

@@ -1,0 +1,28 @@
+services:
+  fry-edge-miner:
+    image: frynetworks/fry-edge-miner:latest
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: fry-edge-miner
+    restart: unless-stopped
+    ports:
+      # C2: Bind UI/API strictly to loopback on the host; never expose frynode's local :8088 control port.
+      - "127.0.0.1:9191:9191"
+      - "51820:51820/udp"
+    environment:
+      - FEM_BIND_ADDR=0.0.0.0:9191
+      - FEM_CONFIG_DIR=/var/lib/fry-edge-miner/config
+      - FEM_DATA_DIR=/var/lib/fry-edge-miner/data
+      - FEM_UI_DIR=/usr/share/fry-edge-miner/ui
+      - RUST_LOG=info
+    volumes:
+      - fem-state:/var/lib/fry-edge-miner
+    # Uncomment for live WireGuard kernel/tun egress inside the container:
+    # cap_add:
+    #   - NET_ADMIN
+    # devices:
+    #   - /dev/net/tun:/dev/net/tun
+
+volumes:
+  fem-state:

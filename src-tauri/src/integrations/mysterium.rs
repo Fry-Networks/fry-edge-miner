@@ -331,6 +331,10 @@ impl Integration for MysteriumIntegration {
         "MystNodes"
     }
 
+    fn check_requirements(&self) -> Result<(), String> {
+        super::platform_matrix::check_host_support(self.id())
+    }
+
     async fn install(&self) -> Result<()> {
         let binary = Self::binary_path();
         if binary.exists() {

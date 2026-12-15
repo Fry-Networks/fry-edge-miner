@@ -11,6 +11,7 @@ pub struct MigrationInfo {
     pub linked_legacy_keys: Vec<String>,
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn check_migration() -> Result<Option<MigrationInfo>, String> {
     let installation = migration::detect_fryhub();
@@ -30,6 +31,7 @@ pub async fn check_migration() -> Result<Option<MigrationInfo>, String> {
     }
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn run_migration(
     wallet: String,

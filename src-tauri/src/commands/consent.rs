@@ -9,9 +9,11 @@
 //! durable record, and the UI reads the audited wording from here rather than
 //! keeping its own copy that could drift out of step with what gets recorded.
 
+#[cfg(feature = "desktop")]
 use crate::integrations::pawns::{self, PawnsIntegration};
 
 /// The only integration with a consent requirement today.
+#[cfg(feature = "desktop")]
 const CONSENT_INTEGRATION_ID: &str = "pawns";
 
 /// What the UI needs to decide whether to prompt, and what to show if it does.
@@ -30,6 +32,7 @@ pub struct ConsentStatus {
     pub recorded_at: Option<String>,
 }
 
+#[cfg(feature = "desktop")]
 fn ensure_consent_integration(integration_id: &str) -> Result<(), String> {
     if integration_id != CONSENT_INTEGRATION_ID {
         return Err("Consent is only tracked for the Pawns.app integration".to_string());
@@ -38,6 +41,7 @@ fn ensure_consent_integration(integration_id: &str) -> Result<(), String> {
 }
 
 /// Current consent state plus the wording to show if consent is missing.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn check_consent(integration_id: String) -> Result<ConsentStatus, String> {
     ensure_consent_integration(&integration_id)?;
@@ -65,6 +69,7 @@ pub async fn check_consent(integration_id: String) -> Result<ConsentStatus, Stri
 /// `wording_version` is the version the dialog actually rendered. A dialog left
 /// open across an update would otherwise record consent to wording the owner
 /// never read, so a mismatch is refused rather than silently accepted.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn grant_consent(integration_id: String, wording_version: String) -> Result<(), String> {
     ensure_consent_integration(&integration_id)?;
@@ -88,6 +93,7 @@ pub async fn grant_consent(integration_id: String, wording_version: String) -> R
 /// The normal disable path records its own withdrawal through the integration's
 /// `stop()`; this command covers an explicit withdrawal, and the UI's fallback
 /// when a toggle failed before `stop()` could run.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn revoke_consent(integration_id: String) -> Result<(), String> {
     ensure_consent_integration(&integration_id)?;

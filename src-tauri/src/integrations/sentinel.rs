@@ -265,6 +265,10 @@ impl Integration for SentinelIntegration {
         "Sentinel dVPN"
     }
 
+    fn check_requirements(&self) -> Result<(), String> {
+        super::platform_matrix::check_host_support(self.id())
+    }
+
     /// B3: a user who clicked the toggle may be asked to approve the Docker
     /// Desktop install once. Satisfying Docker first with that authority leaves
     /// the ordinary install path below untouched — `ensure_docker` is

@@ -214,6 +214,7 @@ pub const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20
 /// survives, so anyone who takes longer than 20s to answer can never grant the
 /// rule. `titan.rs` already made exactly this argument for its own elevation
 /// (`VC_REDIST_INSTALL_TIMEOUT`); this is the same treatment for the other two.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const UAC_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Deadline for commands that legitimately take a while (`docker compose up`,
@@ -364,11 +365,22 @@ impl BoundedOutput for std::process::Command {
     }
 }
 
-/// Attempt to gracefully stop a child process.
-/// Falls back to kill() for v1.
+/// Attempt to gracefully stop a child process (`SIGTERM` on Unix, `kill()` on Windows).
 #[allow(dead_code)] // Phase 3: graceful process management
 pub fn graceful_stop(child: &mut Child) -> io::Result<()> {
-    child.kill()
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+        if rc == 0 {
+            return Ok(());
+        }
+        Err(io::Error::last_os_error())
+    }
+    #[cfg(not(unix))]
+    {
+        child.kill()
+    }
 }
 
 /// Force-kill a child process.

@@ -386,6 +386,14 @@ impl ManagedProcess {
             cmd.args(&args_owned)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                // Place each managed partner in its own Unix process group
+                // (`setpgid(0, 0)`) so `SIGTERM`/`SIGKILL` stop reaches the
+                // entire partner tree without touching FEM itself.
+                cmd.process_group(0);
+            }
             if let Some(ref dir) = cwd_owned {
                 cmd.current_dir(dir);
             }
@@ -451,7 +459,9 @@ impl ManagedProcess {
         self.child.id()
     }
 
-    /// Stop the process. Sends kill signal, waits up to timeout.
+    /// Stop the process. On Unix sends `SIGTERM` to the child's process group
+    /// (`-pgid`) and escalates to `SIGKILL` only if `timeout` elapses; on
+    /// Windows sends `kill()` and waits up to `timeout`.
     pub fn stop(&mut self, timeout: Duration) -> io::Result<()> {
         info!(
             integration = self.integration_id,
@@ -459,26 +469,62 @@ impl ManagedProcess {
             "Stopping process"
         );
 
-        self.child.kill()?;
+        #[cfg(unix)]
+        {
+            let pid = self.child.id() as libc::pid_t;
+            // SAFETY: sending SIGTERM to the child's own process group (`-pid`,
+            // created via `process_group(0)` at spawn time).
+            let pg_rc = unsafe { libc::kill(-pid, libc::SIGTERM) };
+            if pg_rc != 0 {
+                let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+            let start = std::time::Instant::now();
+            loop {
+                match self.child.try_wait()? {
+                    Some(_status) => {
+                        self.drain_logs();
+                        return Ok(());
+                    }
+                    None if start.elapsed() >= timeout => {
+                        warn!(
+                            integration = self.integration_id,
+                            pid = self.child.id(),
+                            "Process did not exit after SIGTERM — escalating to SIGKILL"
+                        );
+                        let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
+                        let _ = self.child.kill();
+                        let _ = self.child.wait();
+                        self.drain_logs();
+                        return Ok(());
+                    }
+                    None => std::thread::sleep(Duration::from_millis(25)),
+                }
+            }
+        }
 
-        let start = std::time::Instant::now();
-        loop {
-            match self.child.try_wait()? {
-                Some(_status) => {
-                    // B23: the child is gone, so both pipes are at EOF — this
-                    // only waits for the scrubber threads to flush what it
-                    // already wrote.
-                    self.drain_logs();
-                    return Ok(());
+        #[cfg(not(unix))]
+        {
+            self.child.kill()?;
+
+            let start = std::time::Instant::now();
+            loop {
+                match self.child.try_wait()? {
+                    Some(_status) => {
+                        // B23: the child is gone, so both pipes are at EOF — this
+                        // only waits for the scrubber threads to flush what it
+                        // already wrote.
+                        self.drain_logs();
+                        return Ok(());
+                    }
+                    None if start.elapsed() >= timeout => {
+                        warn!(
+                            integration = self.integration_id,
+                            "Process did not exit within timeout"
+                        );
+                        return Ok(());
+                    }
+                    None => std::thread::sleep(Duration::from_millis(100)),
                 }
-                None if start.elapsed() >= timeout => {
-                    warn!(
-                        integration = self.integration_id,
-                        "Process did not exit within timeout"
-                    );
-                    return Ok(());
-                }
-                None => std::thread::sleep(Duration::from_millis(100)),
             }
         }
     }
@@ -499,6 +545,11 @@ impl Drop for ManagedProcess {
     fn drop(&mut self) {
         // A plain poll, not the recording one: a dropped process must not record or clear anything.
         if matches!(self.child.try_wait(), Ok(None)) {
+            #[cfg(unix)]
+            {
+                let pid = self.child.id() as libc::pid_t;
+                let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
             let _ = self.child.kill();
             let _ = self.child.wait();
         }

@@ -1,6 +1,8 @@
 use serde::Serialize;
 
-use crate::integrations::docker_manager::{docker_status, status_user_message, DockerStatus};
+use crate::integrations::docker_manager::DockerStatus;
+#[cfg(feature = "desktop")]
+use crate::integrations::docker_manager::{docker_status, status_user_message};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SystemStatus {
@@ -11,6 +13,7 @@ pub struct SystemStatus {
 
 /// System prerequisite snapshot for the frontend (Docker state drives the
 /// availability display of the Diiisco card).
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn get_system_status() -> Result<SystemStatus, String> {
     // docker info + the CIM virtualization probe are blocking subprocesses.

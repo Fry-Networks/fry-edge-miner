@@ -14,10 +14,12 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
+#[cfg(windows)]
 use tracing::{info, warn};
 
 use crate::elevation_gate::{self, ElevationSkipped, ElevationTrigger};
 use crate::integrations::firewall;
+#[cfg(windows)]
 use crate::supervisor::platform::BoundedOutput;
 
 /// Whether hardening needs to (re-)run for `current_version`, given the
@@ -28,7 +30,7 @@ pub fn should_run_hardening(recorded_version: Option<&str>, current_version: &st
 
 /// What the boot pass and the pre-update pass do about hardening.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HardeningDecision {
+pub enum HardeningDecision {
     /// Nothing changed and the rules verify: no prompt, nothing to write.
     Skip,
     /// Same recipe and the rules verify on a new version: no prompt; the
@@ -53,6 +55,7 @@ pub(crate) fn hardening_recipe_sha(frynode_path: &Path) -> String {
 /// both rules verified and the same recipe, a new app version just refreshes
 /// the stamp. A stamp from before recipes were recorded counts as the same
 /// recipe only when a version was recorded and both rules verify.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn hardening_decision(
     recorded_version: Option<&str>,
     current_version: &str,
@@ -83,25 +86,33 @@ pub(crate) fn hardening_decision(
 
 /// The decision for this launch: verifies BOTH FEM-FryNode rules from one
 /// unelevated listing. Returns the current recipe hash for the caller to record.
-pub(crate) fn check_hardening(
+pub fn check_hardening(
     frynode_path: &Path,
     recorded_version: Option<&str>,
     recorded_recipe: Option<&str>,
     current_version: &str,
 ) -> (HardeningDecision, String) {
     let recipe = hardening_recipe_sha(frynode_path);
-    let program = frynode_path.to_string_lossy();
-    let (inbound, outbound) = firewall::verify_program_rules("FEM-FryNode", &program);
-    let decision = hardening_decision(
-        recorded_version,
-        current_version,
-        recorded_recipe,
-        &recipe,
-        inbound,
-        outbound,
-    );
-    info!(?decision, ?inbound, ?outbound, "Hardening verification");
-    (decision, recipe)
+    #[cfg(not(windows))]
+    {
+        let _ = (recorded_version, recorded_recipe, current_version);
+        (HardeningDecision::Skip, recipe)
+    }
+    #[cfg(windows)]
+    {
+        let program = frynode_path.to_string_lossy();
+        let (inbound, outbound) = firewall::verify_program_rules("FEM-FryNode", &program);
+        let decision = hardening_decision(
+            recorded_version,
+            current_version,
+            recorded_recipe,
+            &recipe,
+            inbound,
+            outbound,
+        );
+        info!(?decision, ?inbound, ?outbound, "Hardening verification");
+        (decision, recipe)
+    }
 }
 
 /// All 5 single-quote delimiters recognized by Windows PowerShell 5.1 & 7
@@ -183,6 +194,7 @@ pub(crate) fn firewall_reconcile_commands_ps(frynode_path: &Path) -> Vec<String>
 /// paths with spaces (`Fry Edge Miner`) or apostrophes (`O'Brien`) are never
 /// split by PowerShell's argument-mode tokenizer, clears any exit code from
 /// deleting an absent rule, and propagates any `add rule` failure loudly.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn build_elevated_hardening_script(frynode_path: &Path) -> String {
     let cmds = firewall_reconcile_commands_ps(frynode_path);
     let mut parts = Vec::with_capacity(cmds.len() + 1);
@@ -235,6 +247,7 @@ pub fn build_hardening_script(
 /// mangled by outer expansion) and passed to the elevated child via
 /// `-EncodedCommand` (UTF-16LE base64) so `Start-Process` / `ShellExecuteEx`
 /// never splits or strips quotes across the elevation boundary.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn build_outer_elevation_script(inner: &str) -> String {
     let quoted_inner = ps_quote(inner);
     format!(
@@ -248,6 +261,7 @@ fn build_outer_elevation_script(inner: &str) -> String {
 /// `rule_present` is the ground-truth check that catches a declined UAC
 /// even via some exit-0 path this fix didn't anticipate (defense in depth
 /// beyond the script-level fix above).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn hardening_outcome(exit_code: Option<i32>, rule_present: bool) -> Result<(), String> {
     match exit_code {
         Some(0) if rule_present => Ok(()),
@@ -282,45 +296,55 @@ pub(crate) fn run_hardening_elevated(
     trigger: ElevationTrigger,
 ) -> Result<(), ElevationSkipped> {
     elevation_gate::run_elevated("hardening", version, trigger, || {
-        let inner = build_elevated_hardening_script(frynode_path);
-        let outer = build_outer_elevation_script(&inner);
+        #[cfg(not(windows))]
+        {
+            let _ = frynode_path;
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            let inner = build_elevated_hardening_script(frynode_path);
+            let outer = build_outer_elevation_script(&inner);
 
-        let out = crate::supervisor::platform::command("powershell")
-            .args(["-NoProfile", "-Command", &outer])
-            .output_bounded(crate::supervisor::platform::UAC_ANSWER_TIMEOUT)?;
+            let out = crate::supervisor::platform::command("powershell")
+                .args(["-NoProfile", "-Command", &outer])
+                .output_bounded(crate::supervisor::platform::UAC_ANSWER_TIMEOUT)?;
 
-        // v0.4.29 canary fix: verify the rule ACTUALLY landed before trusting
-        // the exit code — see `hardening_outcome`'s docs.
-        let (inb, outb) =
-            firewall::verify_program_rules("FEM-FryNode", &frynode_path.to_string_lossy());
-        let rule_present =
-            inb == firewall::RuleVerdict::Admitted && outb == firewall::RuleVerdict::Admitted;
+            // v0.4.29 canary fix: verify the rule ACTUALLY landed before trusting
+            // the exit code — see `hardening_outcome`'s docs.
+            let (inb, outb) =
+                firewall::verify_program_rules("FEM-FryNode", &frynode_path.to_string_lossy());
+            let rule_present =
+                inb == firewall::RuleVerdict::Admitted && outb == firewall::RuleVerdict::Admitted;
 
-        match hardening_outcome(out.status.code(), rule_present) {
-            Ok(()) => {
-                info!("Defender exclusions + frynode firewall rule applied (elevated, one-time)");
-                Ok(())
-            }
-            Err(reason) => {
-                // Exit 2/3 mean the prompt was declined or cancelled, not that
-                // the hardening itself went wrong. Signalled to the gate as a
-                // `PermissionDenied` io error so it publishes the
-                // needs-approval state rather than a raw script message.
-                let declined = elevation_gate::is_declined(out.status.code(), None);
-                warn!(
-                    code = out.status.code(),
-                    rule_present,
-                    declined,
-                    reason = %reason,
-                    "Hardening setup declined or failed — continuing unhardened, will retry next launch/update"
-                );
-                if declined {
-                    return Err(anyhow::Error::new(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("hardening setup failed: {reason}"),
-                    )));
+            match hardening_outcome(out.status.code(), rule_present) {
+                Ok(()) => {
+                    info!(
+                        "Defender exclusions + frynode firewall rule applied (elevated, one-time)"
+                    );
+                    Ok(())
                 }
-                anyhow::bail!("hardening setup failed: {reason}")
+                Err(reason) => {
+                    // Exit 2/3 mean the prompt was declined or cancelled, not that
+                    // the hardening itself went wrong. Signalled to the gate as a
+                    // `PermissionDenied` io error so it publishes the
+                    // needs-approval state rather than a raw script message.
+                    let declined = elevation_gate::is_declined(out.status.code(), None);
+                    warn!(
+                        code = out.status.code(),
+                        rule_present,
+                        declined,
+                        reason = %reason,
+                        "Hardening setup declined or failed — continuing unhardened, will retry next launch/update"
+                    );
+                    if declined {
+                        return Err(anyhow::Error::new(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!("hardening setup failed: {reason}"),
+                        )));
+                    }
+                    anyhow::bail!("hardening setup failed: {reason}")
+                }
             }
         }
     })

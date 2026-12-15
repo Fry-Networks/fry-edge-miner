@@ -14,6 +14,7 @@ pub mod iagon;
 pub mod mysterium;
 pub mod mysterium_lan_check;
 pub mod pawns;
+pub mod platform_matrix;
 pub mod port_conflict;
 pub mod reward_model;
 pub mod sentinel;

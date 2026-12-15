@@ -290,6 +290,7 @@ impl AemIntegration {
     /// Force-clean every Olostep artifact so a reinstall starts from zero:
     /// kill the process (exit code ignored — "not running" is expected), then
     /// best-effort delete the install dir, Squirrel temp, and our installer temp.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn force_clean() {
         #[cfg(target_os = "windows")]
         {
@@ -377,6 +378,10 @@ impl Integration for AemIntegration {
 
     fn display_name(&self) -> &str {
         "Olostep"
+    }
+
+    fn check_requirements(&self) -> Result<(), String> {
+        super::platform_matrix::check_host_support("aem")
     }
 
     async fn install(&self) -> Result<()> {

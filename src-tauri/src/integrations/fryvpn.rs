@@ -32,17 +32,17 @@ static OFFCHAIN_NO_ALGO_MODE: AtomicBool = AtomicBool::new(false);
 /// PURE (R7): production default is `true` (zero ALGO required to mine) unless
 /// an operator explicitly opts into the legacy on-chain dVPN funding gate via
 /// `FEM_LEGACY_ONCHAIN_DVPN_GATE=1` or `true`.
-pub(crate) fn production_offchain_no_algo_default_from(raw: Option<&str>) -> bool {
+pub fn production_offchain_no_algo_default_from(raw: Option<&str>) -> bool {
     !raw.map(str::trim)
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-pub(crate) fn production_offchain_no_algo_default() -> bool {
+pub fn production_offchain_no_algo_default() -> bool {
     let raw = std::env::var("FEM_LEGACY_ONCHAIN_DVPN_GATE").ok();
     production_offchain_no_algo_default_from(raw.as_deref())
 }
 
-pub(crate) fn set_offchain_no_algo_mode(enabled: bool) {
+pub fn set_offchain_no_algo_mode(enabled: bool) {
     OFFCHAIN_NO_ALGO_MODE.store(enabled, Ordering::SeqCst);
     if enabled {
         *PARKED_FUNDING_REASON.lock().unwrap() = None;
@@ -128,12 +128,32 @@ impl FryVpnIntegration {
     }
 
     /// Where the bundled resource actually lands: alongside the running
-    /// executable, under `resources/`. True for the installed layout
-    /// (`…\Fry Edge Miner\resources\frynode.exe`) and for `cargo run`
-    /// (`target/<profile>/resources/frynode.exe`).
+    /// executable, under `resources/` (Windows & native Linux tarball), next to
+    /// the daemon binary, or in `/usr/local/bin/frynode` (Linux/Docker).
     fn bundled_candidate() -> Option<PathBuf> {
-        let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-        Some(dir.join("resources").join(Self::binary_name()))
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let in_resources = dir.join("resources").join(Self::binary_name());
+                #[cfg(target_os = "windows")]
+                return Some(in_resources);
+                #[cfg(not(target_os = "windows"))]
+                {
+                    if in_resources.exists() {
+                        return Some(in_resources);
+                    }
+                    let sibling = dir.join(Self::binary_name());
+                    if sibling.exists() {
+                        return Some(sibling);
+                    }
+                    let usr_local = PathBuf::from("/usr/local/bin").join(Self::binary_name());
+                    if usr_local.exists() {
+                        return Some(usr_local);
+                    }
+                    return Some(in_resources);
+                }
+            }
+        }
+        None
     }
 
     /// Pure precedence, so the ordering is testable without touching the disk.
@@ -470,6 +490,7 @@ async fn refresh_funding_notice() {
 /// line. It is deliberately NOT part of `health_check`: a registered node's
 /// health is frynode's own, exactly as on 0.4.33, so the PoC health map and
 /// the reward scalars built from it never see the balance.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn funding_notice() -> Option<String> {
     if is_offchain_no_algo_mode() {
         return None;
@@ -488,12 +509,14 @@ pub(crate) fn set_funding_notice_for_test(notice: Option<String>) {
 /// shortfall appended while it is live. `applies` is the card's own gate for
 /// the notice — fryDVPN, enabled and Healthy — so a dead or disabled node's
 /// card still shows only its real state.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn with_heartbeat_shortfall(block: String, applies: bool) -> String {
     with_heartbeat_shortfall_from(block, applies, funding_notice)
 }
 
 /// `with_heartbeat_shortfall` with the notice source injected, so the gate is
 /// testable without the process-wide wallet watch (c4 BUG LOOP 5, lens-1 NB).
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn with_heartbeat_shortfall_from(
     block: String,
     applies: bool,
@@ -701,13 +724,13 @@ pub(crate) fn clear_rule_park_if_admitted() {
 
 /// R9: whether fryDVPN is currently parked waiting for its Windows Firewall rule.
 #[cfg(test)]
-pub(crate) fn is_rule_parked() -> bool {
+pub fn is_rule_parked() -> bool {
     PARKED_RULE_REASON.lock().unwrap().is_some()
 }
 
 /// R9 test helper: park the firewall rule directly without invoking elevation.
 #[cfg(test)]
-pub(crate) fn park_rule_for_r9_test() {
+pub fn park_rule_for_r9_test() {
     *PARKED_RULE_REASON.lock().unwrap() = Some(firewall_setup_reason(None));
 }
 
@@ -1714,6 +1737,10 @@ impl Integration for FryVpnIntegration {
 
     fn display_name(&self) -> &str {
         "Fry dVPN"
+    }
+
+    fn check_requirements(&self) -> Result<(), String> {
+        super::platform_matrix::check_host_support(self.id())
     }
 
     async fn install(&self) -> Result<()> {

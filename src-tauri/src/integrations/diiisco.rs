@@ -743,6 +743,7 @@ impl Integration for DiiiscoIntegration {
     /// health loop keeps re-triggering. Self-clearing: the next successful
     /// credentials lookup resets the flag.
     fn check_requirements(&self) -> Result<(), String> {
+        super::platform_matrix::check_host_support(self.id())?;
         requirements_for(wallet_missing())
     }
 }

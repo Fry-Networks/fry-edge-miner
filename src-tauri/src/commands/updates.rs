@@ -1,4 +1,5 @@
 use serde::Serialize;
+#[cfg(feature = "desktop")]
 use tauri_plugin_updater::UpdaterExt;
 
 /// Serializable update entry returned to the frontend.
@@ -17,6 +18,7 @@ pub struct UpdateInfo {
 
 /// Check for available updates for FEM itself and every registered integration.
 /// Errors are isolated per source so a single failure never crashes the whole check.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn check_updates(
     app: tauri::AppHandle,
@@ -168,6 +170,7 @@ pub async fn check_updates(
 
 /// Install an update for FEM (`kind == "app"`) or an integration (`kind == "integration"`).
 /// Returns a human-readable result string ("restart required" for app updates).
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn install_update(
     kind: String,

@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+#[cfg(feature = "desktop")]
 use crate::elevation_gate::ElevationTrigger;
 use crate::integrations::{HealthStatus, IntegrationRegistry};
 use crate::supervisor::health::HealthEvent;
@@ -41,7 +42,7 @@ static UNPARK_CONTEXT: OnceLock<UnparkContext> = OnceLock::new();
 /// firewall admission detected by `get_hardening_status` or the 30s health loop
 /// can immediately clear `last_health["fryvpn"]` and start `fryvpn` without
 /// changing `get_hardening_status`'s zero-argument Gate 1 signature.
-pub(crate) fn register_unpark_context(
+pub fn register_unpark_context(
     registry: Arc<Mutex<IntegrationRegistry>>,
     last_health: Arc<RwLock<HashMap<String, HealthStatus>>>,
     last_integration_error: Arc<RwLock<HashMap<String, Option<String>>>>,
@@ -271,7 +272,7 @@ pub(crate) async fn post_hardening_unpark_and_start(
 /// auto-clears `elevation_gate` + `PARKED_RULE_REASON`, advances
 /// `HARDENING_EPOCH`, emits `"hardening-cleared"`, and returns `Ok(None)`.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) async fn get_hardening_status_with_probe(
+pub async fn get_hardening_status_with_probe(
     rules_admitted: bool,
 ) -> Result<Option<String>, String> {
     let blocked = crate::elevation_gate::blocked_reasons()
@@ -288,7 +289,7 @@ pub(crate) async fn get_hardening_status_with_probe(
 /// command for the currently installed frynode binary, so boot-mounted
 /// hardening banners (which only pull `Option<String>` via `get_hardening_status`)
 /// can still display the manual fallback command on timeout or UAC failure.
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn get_manual_hardening_command() -> Result<String, String> {
     let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
     let install_dir = exe_path
@@ -301,7 +302,7 @@ pub async fn get_manual_hardening_command() -> Result<String, String> {
     ))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn get_hardening_status() -> Result<Option<String>, String> {
     let blocked = crate::elevation_gate::blocked_reasons()
         .get("hardening")
@@ -327,6 +328,7 @@ pub async fn get_hardening_status() -> Result<Option<String>, String> {
 /// The ONLY hardening call site that may pass `UserClick`. Boot
 /// (main.rs) and the pre-update re-assert (updater_auto.rs) are unchanged —
 /// both still pass `Automatic`.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn retry_hardening(state: tauri::State<'_, crate::AppState>) -> Result<(), String> {
     let config = state.config.clone();

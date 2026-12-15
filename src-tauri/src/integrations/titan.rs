@@ -18,6 +18,7 @@ use tracing::{info, warn};
 /// (added ≥14.29) and ships only when a modern-enough redist is installed,
 /// so its presence is a reliable single-file proxy for "the whole family is
 /// there" without a registry read.
+#[cfg_attr(not(windows), allow(dead_code))]
 const VC_REDIST_MARKER_DLL: &str = "msvcp140_atomic_wait.dll";
 
 const VC_REDIST_DOWNLOAD_URL: &str = "https://aka.ms/vs/17/release/vc_redist.x64.exe";
@@ -25,6 +26,7 @@ const VC_REDIST_DOWNLOAD_URL: &str = "https://aka.ms/vs/17/release/vc_redist.x64
 /// Pure: does `system_root`'s System32 contain the VC++ 2015-2022 marker
 /// DLL? Parameterized so it is testable against a tempdir instead of the
 /// real `%SystemRoot%`.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn vc_redist_dll_present(system_root: &Path) -> bool {
     system_root
         .join("System32")
@@ -34,11 +36,18 @@ fn vc_redist_dll_present(system_root: &Path) -> bool {
 
 /// Whether the VC++ 2015-2022 x64 runtime titan-edge.exe needs is missing on
 /// this machine.
-pub(crate) fn vc_redist_missing() -> bool {
-    let system_root = std::env::var("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows"));
-    !vc_redist_dll_present(&system_root)
+pub fn vc_redist_missing() -> bool {
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let system_root = std::env::var("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(r"C:\Windows"));
+        !vc_redist_dll_present(&system_root)
+    }
 }
 
 /// H2 review fix: `crate::supervisor::platform::PROBE_TIMEOUT` (20s) is the
@@ -812,6 +821,10 @@ impl Integration for TitanIntegration {
 
     fn display_name(&self) -> &str {
         "Titan Network"
+    }
+
+    fn check_requirements(&self) -> Result<(), String> {
+        super::platform_matrix::check_host_support(self.id())
     }
 
     async fn install(&self) -> Result<()> {
