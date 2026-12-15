@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
+#[cfg(feature = "desktop")]
 use tauri_plugin_updater::UpdaterExt;
 use tracing::{info, warn};
 
@@ -108,6 +109,13 @@ pub(crate) fn select_orphan_pids(listing: &str, roots: &[PathBuf]) -> Vec<u32> {
 /// nothing else. Best-effort throughout: a sweep that cannot run must never
 /// stop FEM starting or updating.
 fn kill_orphans_under(images: &[&str], roots: &[PathBuf], when: &str) {
+    #[cfg(not(windows))]
+    {
+        let _ = (images, roots, when);
+        return;
+    }
+    #[cfg(windows)]
+    {
     if roots.is_empty() {
         warn!(when, "Could not resolve FEM's own directories — skipping the orphan sweep rather than killing by image name");
         return;
@@ -143,11 +151,12 @@ fn kill_orphans_under(images: &[&str], roots: &[PathBuf], when: &str) {
             Err(e) => warn!(when, pid, error = %e, "Orphan cleanup could not run — continuing"),
         }
     }
+    }
 }
 
 /// Sweep `STARTUP_ORPHAN_IMAGES` at boot — but only copies living under FEM's
 /// own directories (B4).
-pub(crate) fn kill_startup_orphans() {
+pub fn kill_startup_orphans() {
     kill_orphans_under(&STARTUP_ORPHAN_IMAGES[..], &fem_roots(), "startup");
 }
 
@@ -497,7 +506,7 @@ pub(crate) const MSI_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::f
 /// from "there is none" — conflating them is what let the update proceed into
 /// the uninstall path.
 #[derive(Debug)]
-pub(crate) enum MsiProbe {
+pub enum MsiProbe {
     Found(MsiUninstallEntry),
     NotFound,
     Inconclusive(String),
@@ -555,7 +564,13 @@ pub(crate) fn msi_remediation_command(uninstall_string: &str) -> String {
 /// Replaces the old `find_msi_uninstall_entry`, whose `Option` return could not
 /// express the difference — and so reported every PowerShell failure and every
 /// timeout as "no MSI installed".
-pub(crate) fn probe_msi_ownership() -> MsiProbe {
+pub fn probe_msi_ownership() -> MsiProbe {
+    #[cfg(not(windows))]
+    {
+        return MsiProbe::NotFound;
+    }
+    #[cfg(windows)]
+    {
     // Raw string: the registry paths are full of backslashes and this is the
     // one place an escaping slip would silently query nothing and then be
     // reported as "no MSI installed".
@@ -566,6 +581,7 @@ pub(crate) fn probe_msi_ownership() -> MsiProbe {
     {
         Ok(out) => msi_probe_outcome(out.status.code(), &String::from_utf8_lossy(&out.stdout)),
         Err(e) => MsiProbe::Inconclusive(format!("the MSI check could not run: {e}")),
+    }
     }
 }
 
@@ -733,6 +749,7 @@ pub(crate) async fn prepare_for_update_install(
 /// - Respects config.auto_update flag (checked each cycle)
 /// - Per-device jitter on install (0–10 min) prevents fleet restarts simultaneously
 /// - Errors logged as warnings, never crash, never block boot
+#[cfg(feature = "desktop")]
 pub async fn spawn_auto_updater(
     app: tauri::AppHandle,
     config: Arc<ConfigStore>,
@@ -772,6 +789,7 @@ pub async fn spawn_auto_updater(
 /// Check for updates and install if available. Returns None if no update,
 /// Some(msg) if action was taken (e.g., "restart required").
 /// Errors are bubbled; caller decides whether to log/retry.
+#[cfg(feature = "desktop")]
 async fn check_and_install_update(
     app: &tauri::AppHandle,
     config: &Arc<ConfigStore>,

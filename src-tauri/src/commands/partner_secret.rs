@@ -69,6 +69,7 @@ pub(crate) fn merge_secret(existing: Option<&str>, key: &str, value: &str) -> St
 /// Deliberately returns only a message on error and never echoes `value`: an
 /// error string reaches the card, `last_integration_error` and the log, and a
 /// token that travelled that far would defeat the point of the masked field.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn set_partner_secret(id: String, value: String) -> Result<(), String> {
     let trimmed = value.trim().to_string();

@@ -185,6 +185,13 @@ pub fn ensure_program_rules(
     purpose: &'static str,
     trigger: crate::elevation_gate::ElevationTrigger,
 ) -> Result<()> {
+    #[cfg(not(windows))]
+    {
+        let _ = (rule_name, program, purpose, trigger);
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
     let program_str = program.to_string_lossy().to_string();
     if let Some(existing) = current_rule_program(rule_name) {
         if existing == program_str.to_lowercase() {
@@ -257,6 +264,7 @@ pub fn ensure_program_rules(
             anyhow::bail!("{skipped}")
         }
     }
+    }
 }
 
 /// Delete the rules (elevated, warn-only). Used by force-clean/uninstall.
@@ -265,6 +273,13 @@ pub fn delete_rules(
     purpose: &'static str,
     trigger: crate::elevation_gate::ElevationTrigger,
 ) {
+    #[cfg(not(windows))]
+    {
+        let _ = (rule_name, purpose, trigger);
+        return;
+    }
+    #[cfg(windows)]
+    {
     if current_rule_program(rule_name).is_none() {
         return;
     }
@@ -287,11 +302,12 @@ pub fn delete_rules(
         Ok(()) => info!(rule = rule_name, "Firewall rules deleted"),
         Err(skipped) => warn!(rule = rule_name, reason = %skipped, "Firewall rule delete skipped"),
     }
+    }
 }
 
 /// D-C5-2: what Windows Firewall says about frynode's inbound allow rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RuleVerdict {
+pub enum RuleVerdict {
     /// An enabled inbound allow rule for this exact program covers every
     /// active network profile.
     Admitted,
@@ -726,7 +742,14 @@ pub(crate) fn combine_program_rule_verdicts(
 /// first (by rule name, then locale-independent by-program leaf match) and
 /// falling back to native Win32 `netsh advfirewall` only when PowerShell is
 /// unreadable or did not prove an authoritative profile/disabled rejection.
-pub(crate) fn verify_program_rules(rule_name: &str, program: &str) -> (RuleVerdict, RuleVerdict) {
+pub fn verify_program_rules(rule_name: &str, program: &str) -> (RuleVerdict, RuleVerdict) {
+    #[cfg(not(windows))]
+    {
+        let _ = (rule_name, program);
+        return (RuleVerdict::Admitted, RuleVerdict::Admitted);
+    }
+    #[cfg(windows)]
+    {
     let ps_listing = rule_listing(rule_name);
     let ps_named = (
         rule_verdict(ps_listing.as_deref(), program),
@@ -755,6 +778,7 @@ pub(crate) fn verify_program_rules(rule_name: &str, program: &str) -> (RuleVerdi
         }
         Some((nin, nout))
     })
+    }
 }
 
 #[cfg(test)]

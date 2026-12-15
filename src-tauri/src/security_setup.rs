@@ -28,7 +28,7 @@ pub fn should_run_hardening(recorded_version: Option<&str>, current_version: &st
 
 /// What the boot pass and the pre-update pass do about hardening.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HardeningDecision {
+pub enum HardeningDecision {
     /// Nothing changed and the rules verify: no prompt, nothing to write.
     Skip,
     /// Same recipe and the rules verify on a new version: no prompt; the
@@ -83,13 +83,20 @@ pub(crate) fn hardening_decision(
 
 /// The decision for this launch: verifies BOTH FEM-FryNode rules from one
 /// unelevated listing. Returns the current recipe hash for the caller to record.
-pub(crate) fn check_hardening(
+pub fn check_hardening(
     frynode_path: &Path,
     recorded_version: Option<&str>,
     recorded_recipe: Option<&str>,
     current_version: &str,
 ) -> (HardeningDecision, String) {
     let recipe = hardening_recipe_sha(frynode_path);
+    #[cfg(not(windows))]
+    {
+        let _ = (recorded_version, recorded_recipe, current_version);
+        return (HardeningDecision::Skip, recipe);
+    }
+    #[cfg(windows)]
+    {
     let program = frynode_path.to_string_lossy();
     let (inbound, outbound) = firewall::verify_program_rules("FEM-FryNode", &program);
     let decision = hardening_decision(
@@ -102,6 +109,7 @@ pub(crate) fn check_hardening(
     );
     info!(?decision, ?inbound, ?outbound, "Hardening verification");
     (decision, recipe)
+    }
 }
 
 /// All 5 single-quote delimiters recognized by Windows PowerShell 5.1 & 7
@@ -282,6 +290,13 @@ pub(crate) fn run_hardening_elevated(
     trigger: ElevationTrigger,
 ) -> Result<(), ElevationSkipped> {
     elevation_gate::run_elevated("hardening", version, trigger, || {
+        #[cfg(not(windows))]
+        {
+            let _ = frynode_path;
+            return Ok(());
+        }
+        #[cfg(windows)]
+        {
         let inner = build_elevated_hardening_script(frynode_path);
         let outer = build_outer_elevation_script(&inner);
 
@@ -322,6 +337,7 @@ pub(crate) fn run_hardening_elevated(
                 }
                 anyhow::bail!("hardening setup failed: {reason}")
             }
+        }
         }
     })
 }

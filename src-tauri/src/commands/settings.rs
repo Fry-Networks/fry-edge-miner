@@ -76,6 +76,7 @@ pub struct ConfigPaths {
     pub roaming: Option<String>,
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn get_config_paths(
     state: tauri::State<'_, crate::AppState>,
@@ -90,6 +91,7 @@ pub async fn get_config_paths(
     })
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn get_settings(
     state: tauri::State<'_, crate::AppState>,
@@ -101,6 +103,7 @@ pub async fn get_settings(
     Ok(view)
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn save_settings(
     app: tauri::AppHandle,
@@ -161,6 +164,7 @@ pub async fn save_settings(
 /// which is session-gated. A device-token-authenticated write would let anyone
 /// holding a miner key redirect another user's payouts, so the UI links to the
 /// dashboard for that and this command only fixes the local value.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn set_wallet_address(
     address: String,
@@ -211,6 +215,7 @@ fn describe_storage(configured: Option<&str>) -> StorageLocation {
     }
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn get_storage_location(
     state: tauri::State<'_, crate::AppState>,
@@ -219,6 +224,7 @@ pub async fn get_storage_location(
 }
 
 /// `path: None` or an empty string reverts to the historic default.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn set_storage_location(
     path: Option<String>,
@@ -231,9 +237,10 @@ pub async fn set_storage_location(
             .ok()
             .and_then(|e| e.parent().map(|d| d.to_path_buf()))
             .unwrap_or_default();
-        crate::storage_location::validate_pure(p, &install_dir).map_err(|e| e.message())?;
+        crate::storage_location::validate_pure_for_platform(p, &install_dir)
+            .map_err(|e| e.platform_message())?;
         let root = crate::storage_location::storage_root_for(p);
-        crate::storage_location::probe_writable(&root).map_err(|e| e.message())?;
+        crate::storage_location::probe_writable(&root).map_err(|e| e.platform_message())?;
     }
 
     state

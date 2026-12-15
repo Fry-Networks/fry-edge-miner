@@ -50,6 +50,7 @@ fn timeout_message_with(step: &str, id: &str, bound: Duration) -> String {
 /// Named because clippy::type_complexity flags the bare tuple.
 type IntegrationEntry = (String, String, bool, Option<String>, bool, Option<String>);
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn get_integrations(
     state: tauri::State<'_, crate::AppState>,
@@ -175,6 +176,7 @@ fn block_line(block: Option<&String>, fryvpn_live: bool) -> Option<String> {
     block.map(|b| crate::integrations::fryvpn::with_heartbeat_shortfall(b.clone(), fryvpn_live))
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn install_integration(
     id: String,
@@ -213,6 +215,7 @@ fn should_persist_timed_out_enable(id: &str) -> bool {
 /// A5: record the enable intent of a rejected Diiisco enable in the config
 /// only. The registry stays as it was, so this session's toggle still reads
 /// off; the next launch restores the intent and tries again.
+#[cfg(feature = "desktop")]
 fn persist_rejected_diiisco_enable(
     state: &tauri::State<'_, crate::AppState>,
     id: &str,
@@ -224,6 +227,7 @@ fn persist_rejected_diiisco_enable(
 }
 
 /// A5: the same, for a Diiisco enable step that hit the toggle timeout.
+#[cfg(feature = "desktop")]
 fn persist_timed_out_diiisco_enable(state: &tauri::State<'_, crate::AppState>, id: &str) {
     if should_persist_timed_out_enable(id) {
         persist_enable_intent(state, id);
@@ -271,6 +275,7 @@ fn should_restore_intent_after_failed_enable(id: &str, err: &anyhow::Error) -> b
 /// G2: persist a Diiisco enable intent BEFORE its install/start step begins,
 /// so an app exit at any time after the click keeps it. Returns what has to
 /// be restored on a generic failure (`None` = nothing was written).
+#[cfg(feature = "desktop")]
 fn persist_early_diiisco_intent(
     state: &tauri::State<'_, crate::AppState>,
     id: &str,
@@ -291,6 +296,7 @@ fn persist_early_diiisco_intent(
 }
 
 /// G2: a generic (non-rejection) enable failure puts the previous intent back.
+#[cfg(feature = "desktop")]
 fn restore_intent_after_failed_enable(
     state: &tauri::State<'_, crate::AppState>,
     id: &str,
@@ -310,6 +316,7 @@ fn restore_intent_after_failed_enable(
     }
 }
 
+#[cfg(feature = "desktop")]
 fn persist_enable_intent(state: &tauri::State<'_, crate::AppState>, id: &str) {
     if let Err(e) = state.config.update(|cfg| {
         cfg.integrations_enabled.insert(id.to_string(), true);
@@ -324,6 +331,7 @@ fn persist_enable_intent(state: &tauri::State<'_, crate::AppState>, id: &str) {
 /// else: `last_integration_error` was never written, so the per-card error
 /// slot stayed empty and - once the next poll cleared the toast - the toggle
 /// simply appeared to flip itself back off with no explanation anywhere.
+#[cfg(feature = "desktop")]
 fn record_enable_error(state: &tauri::State<'_, crate::AppState>, id: &str, msg: &str) {
     if let Ok(mut errs) = state.last_integration_error.write() {
         errs.insert(id.to_string(), Some(msg.to_string()));
@@ -418,6 +426,7 @@ fn rearm_docker_prerequisite(requires_docker: bool) {
     }
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn toggle_integration(
     id: String,
@@ -632,6 +641,7 @@ pub async fn toggle_integration(
 /// (F2: uninstalled Olostep would neither reinstall nor surface why). Kills
 /// the partner process, wipes every install artifact, then re-runs
 /// install + start. Currently supported for Olostep (aem) only.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn force_reinstall_integration(
     id: String,

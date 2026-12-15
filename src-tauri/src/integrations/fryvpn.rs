@@ -128,12 +128,32 @@ impl FryVpnIntegration {
     }
 
     /// Where the bundled resource actually lands: alongside the running
-    /// executable, under `resources/`. True for the installed layout
-    /// (`…\Fry Edge Miner\resources\frynode.exe`) and for `cargo run`
-    /// (`target/<profile>/resources/frynode.exe`).
+    /// executable, under `resources/` (Windows & native Linux tarball), next to
+    /// the daemon binary, or in `/usr/local/bin/frynode` (Linux/Docker).
     fn bundled_candidate() -> Option<PathBuf> {
-        let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-        Some(dir.join("resources").join(Self::binary_name()))
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let in_resources = dir.join("resources").join(Self::binary_name());
+                #[cfg(target_os = "windows")]
+                return Some(in_resources);
+                #[cfg(not(target_os = "windows"))]
+                {
+                    if in_resources.exists() {
+                        return Some(in_resources);
+                    }
+                    let sibling = dir.join(Self::binary_name());
+                    if sibling.exists() {
+                        return Some(sibling);
+                    }
+                    let usr_local = PathBuf::from("/usr/local/bin").join(Self::binary_name());
+                    if usr_local.exists() {
+                        return Some(usr_local);
+                    }
+                    return Some(in_resources);
+                }
+            }
+        }
+        None
     }
 
     /// Pure precedence, so the ordering is testable without touching the disk.
@@ -1714,6 +1734,10 @@ impl Integration for FryVpnIntegration {
 
     fn display_name(&self) -> &str {
         "Fry dVPN"
+    }
+
+    fn check_requirements(&self) -> Result<(), String> {
+        super::platform_matrix::check_host_support(self.id())
     }
 
     async fn install(&self) -> Result<()> {

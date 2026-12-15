@@ -288,7 +288,7 @@ pub(crate) async fn get_hardening_status_with_probe(
 /// command for the currently installed frynode binary, so boot-mounted
 /// hardening banners (which only pull `Option<String>` via `get_hardening_status`)
 /// can still display the manual fallback command on timeout or UAC failure.
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn get_manual_hardening_command() -> Result<String, String> {
     let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
     let install_dir = exe_path
@@ -301,7 +301,7 @@ pub async fn get_manual_hardening_command() -> Result<String, String> {
     ))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn get_hardening_status() -> Result<Option<String>, String> {
     let blocked = crate::elevation_gate::blocked_reasons()
         .get("hardening")
@@ -327,6 +327,7 @@ pub async fn get_hardening_status() -> Result<Option<String>, String> {
 /// The ONLY hardening call site that may pass `UserClick`. Boot
 /// (main.rs) and the pre-update re-assert (updater_auto.rs) are unchanged —
 /// both still pass `Automatic`.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn retry_hardening(state: tauri::State<'_, crate::AppState>) -> Result<(), String> {
     let config = state.config.clone();

@@ -155,6 +155,7 @@ impl Integration for IagonIntegration {
     }
 
     fn check_requirements(&self) -> Result<(), String> {
+        super::platform_matrix::check_host_support(self.id())?;
         Self::evaluate_requirements(
             crate::system_info::available_disk_gb(&partners_base_dir()),
             crate::system_info::total_ram_gb(),

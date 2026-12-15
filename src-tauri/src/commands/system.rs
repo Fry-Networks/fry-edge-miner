@@ -11,6 +11,7 @@ pub struct SystemStatus {
 
 /// System prerequisite snapshot for the frontend (Docker state drives the
 /// availability display of the Diiisco card).
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn get_system_status() -> Result<SystemStatus, String> {
     // docker info + the CIM virtualization probe are blocking subprocesses.

@@ -1144,6 +1144,7 @@ impl Integration for SpaceAcresIntegration {
     /// device submits — i.e. under-provisioned devices were paid less than
     /// they earned. Reads only memoised probes, per the trait's cheapness rule.
     fn check_requirements(&self) -> Result<(), String> {
+        super::platform_matrix::check_host_support("space_acres")?;
         evaluate_requirements(
             ssd_state_for_requirements(),
             crate::system_info::available_disk_gb(&partners_base_dir()),

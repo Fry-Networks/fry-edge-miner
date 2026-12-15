@@ -299,6 +299,7 @@ pub fn resolve_stored_miner_key(stored: Option<&str>) -> (Option<String>, bool) 
     }
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn get_device_info(
     state: tauri::State<'_, crate::AppState>,
@@ -374,6 +375,7 @@ pub async fn get_device_info(
     })
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn register_device(
     wallet: String,
@@ -621,6 +623,7 @@ pub(crate) fn clear_local_identity_in(
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn deregister_device(
     force: Option<bool>,
@@ -653,6 +656,7 @@ pub async fn deregister_device(
 /// Clear only this PC's local miner key / identity without calling DELETE on
 /// hardwareapi — safe when the user accidentally reused an active key from
 /// another PC and needs to switch this PC to a different key.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn switch_miner_key_local(
     state: tauri::State<'_, crate::AppState>,
@@ -663,6 +667,7 @@ pub async fn switch_miner_key_local(
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn set_device_name(
     name: String,
@@ -1253,6 +1258,7 @@ pub async fn renew_or_acquire_lease_with_recovery(
     }
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn get_reporting_status(
     state: tauri::State<'_, crate::AppState>,

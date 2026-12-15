@@ -379,6 +379,10 @@ impl Integration for AemIntegration {
         "Olostep"
     }
 
+    fn check_requirements(&self) -> Result<(), String> {
+        super::platform_matrix::check_host_support("aem")
+    }
+
     async fn install(&self) -> Result<()> {
         if Self::olostep_binary().is_some() {
             info!("OlostepBrowser already installed");

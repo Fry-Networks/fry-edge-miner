@@ -34,11 +34,18 @@ fn vc_redist_dll_present(system_root: &Path) -> bool {
 
 /// Whether the VC++ 2015-2022 x64 runtime titan-edge.exe needs is missing on
 /// this machine.
-pub(crate) fn vc_redist_missing() -> bool {
-    let system_root = std::env::var("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows"));
-    !vc_redist_dll_present(&system_root)
+pub fn vc_redist_missing() -> bool {
+    #[cfg(not(target_os = "windows"))]
+    {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let system_root = std::env::var("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(r"C:\Windows"));
+        !vc_redist_dll_present(&system_root)
+    }
 }
 
 /// H2 review fix: `crate::supervisor::platform::PROBE_TIMEOUT` (20s) is the
@@ -812,6 +819,10 @@ impl Integration for TitanIntegration {
 
     fn display_name(&self) -> &str {
         "Titan Network"
+    }
+
+    fn check_requirements(&self) -> Result<(), String> {
+        super::platform_matrix::check_host_support(self.id())
     }
 
     async fn install(&self) -> Result<()> {

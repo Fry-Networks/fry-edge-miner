@@ -38,6 +38,7 @@ fn ensure_consent_integration(integration_id: &str) -> Result<(), String> {
 }
 
 /// Current consent state plus the wording to show if consent is missing.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn check_consent(integration_id: String) -> Result<ConsentStatus, String> {
     ensure_consent_integration(&integration_id)?;
@@ -65,6 +66,7 @@ pub async fn check_consent(integration_id: String) -> Result<ConsentStatus, Stri
 /// `wording_version` is the version the dialog actually rendered. A dialog left
 /// open across an update would otherwise record consent to wording the owner
 /// never read, so a mismatch is refused rather than silently accepted.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn grant_consent(integration_id: String, wording_version: String) -> Result<(), String> {
     ensure_consent_integration(&integration_id)?;
@@ -88,6 +90,7 @@ pub async fn grant_consent(integration_id: String, wording_version: String) -> R
 /// The normal disable path records its own withdrawal through the integration's
 /// `stop()`; this command covers an explicit withdrawal, and the UI's fallback
 /// when a toggle failed before `stop()` could run.
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn revoke_consent(integration_id: String) -> Result<(), String> {
     ensure_consent_integration(&integration_id)?;

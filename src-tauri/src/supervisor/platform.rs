@@ -364,11 +364,22 @@ impl BoundedOutput for std::process::Command {
     }
 }
 
-/// Attempt to gracefully stop a child process.
-/// Falls back to kill() for v1.
+/// Attempt to gracefully stop a child process (`SIGTERM` on Unix, `kill()` on Windows).
 #[allow(dead_code)] // Phase 3: graceful process management
 pub fn graceful_stop(child: &mut Child) -> io::Result<()> {
-    child.kill()
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+        if rc == 0 {
+            return Ok(());
+        }
+        Err(io::Error::last_os_error())
+    }
+    #[cfg(not(unix))]
+    {
+        child.kill()
+    }
 }
 
 /// Force-kill a child process.

@@ -54,6 +54,27 @@ impl StorageDirError {
             ),
         }
     }
+
+    /// Platform-aware guidance message (POSIX examples on Unix, Windows drive examples on Windows).
+    pub fn platform_message(&self) -> String {
+        #[cfg(unix)]
+        match self {
+            Self::NotAbsolute => {
+                "Enter an absolute path beginning with /, for example /var/lib/fry-edge-miner."
+                    .to_string()
+            }
+            Self::NetworkPath => {
+                "Network UNC paths (//server/share) are not supported directly. Mount the share \
+                 locally or choose a local directory."
+                    .to_string()
+            }
+            _ => self.message(),
+        }
+        #[cfg(not(unix))]
+        {
+            self.message()
+        }
+    }
 }
 
 /// A literal UNC path. Rejected because `probe_disk_gb` returns `None` for UNC
@@ -91,11 +112,15 @@ pub fn is_inside_install_dir(candidate: &str, install_dir: &Path) -> bool {
 /// `<user path>/FryEdgeMiner/partners`, idempotent if the leaf is already
 /// there, so re-saving a path FEM displayed does not double it.
 pub fn storage_root_for(user_path: &str) -> PathBuf {
-    let trimmed = user_path.trim().trim_end_matches(['\\', '/']);
+    let raw_trimmed = user_path.trim();
+    let trimmed = raw_trimmed.trim_end_matches(['\\', '/']);
     // `"D:\"` trimmed to `"D:"` is a DRIVE-RELATIVE path on Windows, so
     // pushing onto it yields `D:FryEdgeMiner` (relative to the current
     // directory on D:) rather than `D:\FryEdgeMiner`. Put the root back.
-    let normalized = if trimmed.ends_with(':') {
+    // Similarly, POSIX `"/"` trimmed to `""` would yield relative `FryEdgeMiner`.
+    let normalized = if trimmed.is_empty() && raw_trimmed.starts_with('/') {
+        "/".to_string()
+    } else if trimmed.ends_with(':') {
         format!("{trimmed}\\")
     } else {
         trimmed.to_string()
@@ -134,6 +159,61 @@ pub fn validate_pure(user_path: &str, install_dir: &Path) -> Result<(), StorageD
         ));
     }
     Ok(())
+}
+
+/// POSIX component-boundary-aware containment check (case-sensitive).
+pub fn is_inside_install_dir_posix(candidate: &str, install_dir: &Path) -> bool {
+    fn norm_posix(s: &str) -> String {
+        let trimmed = s.trim();
+        let stripped = trimmed.trim_end_matches('/');
+        if stripped.is_empty() && trimmed.starts_with('/') {
+            "/".to_string()
+        } else {
+            stripped.to_string()
+        }
+    }
+    let c = norm_posix(candidate);
+    let i = norm_posix(&install_dir.to_string_lossy());
+    if i.is_empty() || i == "/" {
+        return false;
+    }
+    c == i || c.starts_with(&format!("{i}/"))
+}
+
+/// POSIX storage path validation (Linux/macOS): accepts absolute `/...` paths,
+/// rejects empty/relative/NUL paths, UNC `//server/share`, and paths inside `install_dir`.
+pub fn validate_pure_posix(user_path: &str, install_dir: &Path) -> Result<(), StorageDirError> {
+    let p = user_path.trim();
+    if p.is_empty() || p.contains('\0') {
+        return Err(StorageDirError::NotAbsolute);
+    }
+    if is_unc(p) {
+        return Err(StorageDirError::NetworkPath);
+    }
+    if !p.starts_with('/') {
+        return Err(StorageDirError::NotAbsolute);
+    }
+    if is_inside_install_dir_posix(p, install_dir) {
+        return Err(StorageDirError::InsideInstallDir(
+            install_dir.to_string_lossy().to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Host-platform storage path validation: POSIX rules on Unix, drive-letter rules on Windows.
+pub fn validate_pure_for_platform(
+    user_path: &str,
+    install_dir: &Path,
+) -> Result<(), StorageDirError> {
+    #[cfg(unix)]
+    {
+        validate_pure_posix(user_path, install_dir)
+    }
+    #[cfg(not(unix))]
+    {
+        validate_pure(user_path, install_dir)
+    }
 }
 
 /// The ONLY filesystem-touching function here.

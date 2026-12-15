@@ -445,6 +445,7 @@ mod readiness_tests {
     }
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn get_reward_summary(
     state: tauri::State<'_, crate::AppState>,
@@ -662,6 +663,7 @@ pub(crate) fn load_poc_slots_for_date(
     Ok(slots)
 }
 
+#[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn get_poc_slots(
     date: Option<String>,
