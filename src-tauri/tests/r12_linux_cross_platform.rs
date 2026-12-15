@@ -5,29 +5,45 @@
 //! - Unix `ManagedProcess` process-group (`setpgid`) + graceful `SIGTERM` -> `SIGKILL` stop
 //! - Live `fem-daemon` HTTP `/health`, `/api/*`, UI static asset serving, traversal rejection & config load
 
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "daemon")]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "daemon")]
 use std::sync::Arc;
+#[cfg(any(unix, feature = "daemon"))]
 use std::time::Duration;
 
+#[cfg(feature = "daemon")]
 use fem_core::daemon::{
     build_router, init_daemon_app, is_safe_relative_asset_path, shutdown_daemon, spawn_poc_loop,
     DaemonConfig,
 };
+#[cfg(unix)]
 use fem_core::elevation_gate::ElevationTrigger;
+#[cfg(unix)]
 use fem_core::integrations::aem::AemIntegration;
+#[cfg(unix)]
 use fem_core::integrations::firewall::{ensure_program_rules, verify_program_rules, RuleVerdict};
+#[cfg(unix)]
 use fem_core::integrations::platform_matrix::{
     capability_matrix, partner_capability, PartnerSupport, TargetArch, TargetOs,
 };
+#[cfg(unix)]
 use fem_core::integrations::space_acres::SpaceAcresIntegration;
+#[cfg(unix)]
 use fem_core::integrations::titan::vc_redist_missing;
+#[cfg(unix)]
 use fem_core::integrations::{Integration, IntegrationRegistry};
+#[cfg(unix)]
 use fem_core::security_setup::{check_hardening, HardeningDecision};
+#[cfg(unix)]
 use fem_core::storage_location::{
     storage_root_for, validate_pure_for_platform, validate_pure_posix, StorageDirError,
 };
+#[cfg(unix)]
 use fem_core::supervisor::process::ManagedProcess;
+#[cfg(unix)]
 use fem_core::updater_auto::{kill_startup_orphans, probe_msi_ownership, MsiProbe};
 
 #[cfg(unix)]
@@ -241,6 +257,7 @@ fn r12_unix_managed_process_uses_setpgid_and_graceful_sigterm_stop() {
     );
 }
 
+#[cfg(feature = "daemon")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r12_fem_daemon_http_health_ui_serving_capabilities_and_config_load() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -427,6 +444,7 @@ async fn r12_fem_daemon_http_health_ui_serving_capabilities_and_config_load() {
     server.abort();
 }
 
+#[cfg(feature = "daemon")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r12_dry_run_poc_sends_zero_http_puts_to_backend() {
     let put_hits = Arc::new(AtomicUsize::new(0));

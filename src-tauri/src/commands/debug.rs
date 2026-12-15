@@ -102,6 +102,7 @@ pub async fn export_debug_bundle(
 /// Entries are sorted so a bundle is reproducible; `read_dir` order is not
 /// guaranteed. Unreadable directories yield nothing rather than failing the
 /// export — a partial bundle beats no bundle when someone is reporting a bug.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn bundle_entries(root: &std::path::Path) -> Vec<(PathBuf, String)> {
     let mut out: Vec<(PathBuf, String)> = Vec::new();
     if !root.exists() {
@@ -149,6 +150,7 @@ fn bundle_entries(root: &std::path::Path) -> Vec<(PathBuf, String)> {
 
 /// Timestamp for the default bundle filename, so repeated exports don't
 /// overwrite each other.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn bundle_stamp() -> String {
     chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
 }

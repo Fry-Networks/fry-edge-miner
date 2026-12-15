@@ -72,10 +72,12 @@ pub enum PartnerSupport {
 }
 
 impl PartnerSupport {
+    #[allow(dead_code)] // Public fem_core / fem-daemon API
     pub fn is_supported(&self) -> bool {
         !matches!(self, Self::Unsupported { .. })
     }
 
+    #[allow(dead_code)] // Public fem_core / fem-daemon API
     pub fn unsupported_reason(&self) -> Option<&str> {
         match self {
             Self::Unsupported { reason } => Some(reason.as_str()),
@@ -84,6 +86,7 @@ impl PartnerSupport {
     }
 }
 
+#[allow(dead_code)] // Public fem_core / fem-daemon API
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartnerCapabilityRow {
     pub id: String,
@@ -94,6 +97,7 @@ pub struct PartnerCapabilityRow {
 }
 
 /// Known active partner IDs in canonical order.
+#[allow(dead_code)] // Public fem_core / fem-daemon API
 pub const ALL_PARTNER_IDS: [&str; 10] = [
     "fryvpn",
     "aem",
@@ -264,6 +268,7 @@ pub fn check_host_support(id: &str) -> Result<(), String> {
 }
 
 /// Full capability table for a target `(os, arch)` (exposed by `fem-daemon` `/api/capabilities`).
+#[allow(dead_code)] // Public fem_core / fem-daemon API
 pub fn capability_matrix(os: TargetOs, arch: TargetArch) -> Vec<PartnerCapabilityRow> {
     ALL_PARTNER_IDS
         .iter()

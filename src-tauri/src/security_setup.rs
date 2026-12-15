@@ -14,10 +14,12 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
+#[cfg(windows)]
 use tracing::{info, warn};
 
 use crate::elevation_gate::{self, ElevationSkipped, ElevationTrigger};
 use crate::integrations::firewall;
+#[cfg(windows)]
 use crate::supervisor::platform::BoundedOutput;
 
 /// Whether hardening needs to (re-)run for `current_version`, given the
@@ -53,6 +55,7 @@ pub(crate) fn hardening_recipe_sha(frynode_path: &Path) -> String {
 /// both rules verified and the same recipe, a new app version just refreshes
 /// the stamp. A stamp from before recipes were recorded counts as the same
 /// recipe only when a version was recorded and both rules verify.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn hardening_decision(
     recorded_version: Option<&str>,
     current_version: &str,
@@ -93,7 +96,7 @@ pub fn check_hardening(
     #[cfg(not(windows))]
     {
         let _ = (recorded_version, recorded_recipe, current_version);
-        return (HardeningDecision::Skip, recipe);
+        (HardeningDecision::Skip, recipe)
     }
     #[cfg(windows)]
     {
@@ -191,6 +194,7 @@ pub(crate) fn firewall_reconcile_commands_ps(frynode_path: &Path) -> Vec<String>
 /// paths with spaces (`Fry Edge Miner`) or apostrophes (`O'Brien`) are never
 /// split by PowerShell's argument-mode tokenizer, clears any exit code from
 /// deleting an absent rule, and propagates any `add rule` failure loudly.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn build_elevated_hardening_script(frynode_path: &Path) -> String {
     let cmds = firewall_reconcile_commands_ps(frynode_path);
     let mut parts = Vec::with_capacity(cmds.len() + 1);
@@ -243,6 +247,7 @@ pub fn build_hardening_script(
 /// mangled by outer expansion) and passed to the elevated child via
 /// `-EncodedCommand` (UTF-16LE base64) so `Start-Process` / `ShellExecuteEx`
 /// never splits or strips quotes across the elevation boundary.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn build_outer_elevation_script(inner: &str) -> String {
     let quoted_inner = ps_quote(inner);
     format!(
@@ -256,6 +261,7 @@ fn build_outer_elevation_script(inner: &str) -> String {
 /// `rule_present` is the ground-truth check that catches a declined UAC
 /// even via some exit-0 path this fix didn't anticipate (defense in depth
 /// beyond the script-level fix above).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn hardening_outcome(exit_code: Option<i32>, rule_present: bool) -> Result<(), String> {
     match exit_code {
         Some(0) if rule_present => Ok(()),
@@ -293,7 +299,7 @@ pub(crate) fn run_hardening_elevated(
         #[cfg(not(windows))]
         {
             let _ = frynode_path;
-            return Ok(());
+            Ok(())
         }
         #[cfg(windows)]
         {

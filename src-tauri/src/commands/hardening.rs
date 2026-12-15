@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+#[cfg(feature = "desktop")]
 use crate::elevation_gate::ElevationTrigger;
 use crate::integrations::{HealthStatus, IntegrationRegistry};
 use crate::supervisor::health::HealthEvent;
@@ -41,7 +42,7 @@ static UNPARK_CONTEXT: OnceLock<UnparkContext> = OnceLock::new();
 /// firewall admission detected by `get_hardening_status` or the 30s health loop
 /// can immediately clear `last_health["fryvpn"]` and start `fryvpn` without
 /// changing `get_hardening_status`'s zero-argument Gate 1 signature.
-pub(crate) fn register_unpark_context(
+pub fn register_unpark_context(
     registry: Arc<Mutex<IntegrationRegistry>>,
     last_health: Arc<RwLock<HashMap<String, HealthStatus>>>,
     last_integration_error: Arc<RwLock<HashMap<String, Option<String>>>>,
@@ -271,7 +272,7 @@ pub(crate) async fn post_hardening_unpark_and_start(
 /// auto-clears `elevation_gate` + `PARKED_RULE_REASON`, advances
 /// `HARDENING_EPOCH`, emits `"hardening-cleared"`, and returns `Ok(None)`.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) async fn get_hardening_status_with_probe(
+pub async fn get_hardening_status_with_probe(
     rules_admitted: bool,
 ) -> Result<Option<String>, String> {
     let blocked = crate::elevation_gate::blocked_reasons()

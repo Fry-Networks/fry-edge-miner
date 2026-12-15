@@ -149,7 +149,7 @@ impl PawnsIntegration {
     }
 
     /// Rotate this device consent log, best effort.
-    pub(crate) fn rotate_consent_log() {
+    pub fn rotate_consent_log() {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -274,6 +274,7 @@ impl PawnsIntegration {
     }
 
     /// Record the device owner consenting (CLI Addendum §5.8).
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn grant_consent() {
         Self::record_consent_event("consent");
     }
@@ -303,6 +304,7 @@ impl PawnsIntegration {
     }
 
     /// Record the device owner withdrawing consent (CLI Addendum §5.8).
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn revoke_consent() {
         Self::record_consent_event("withdrawal");
     }
@@ -481,21 +483,25 @@ pub(crate) struct ConsentRecord {
 
 /// The audited disclosure the device owner has to be shown (§5.4 (a)–(e)).
 /// Handed to the UI so the wording exists in exactly one place.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn consent_disclosure() -> &'static str {
     CONSENT_DISCLOSURE
 }
 
 /// Version of the wording above, recorded with every consent entry.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn consent_wording_version() -> &'static str {
     CONSENT_WORDING_VERSION
 }
 
 /// The terms document the owner accepts, for the UI to link.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn terms_url() -> &'static str {
     TERMS_URL
 }
 
 /// Edition of that document, recorded with every consent entry.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn terms_version() -> &'static str {
     TERMS_VERSION
 }

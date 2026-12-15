@@ -200,6 +200,7 @@ pub struct StorageLocation {
     pub fallback_reason: Option<String>,
 }
 
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn describe_storage(configured: Option<&str>) -> StorageLocation {
     let default = crate::integrations::download::default_partners_base_dir();
     let active = crate::integrations::download::partners_base_dir();

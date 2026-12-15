@@ -214,6 +214,7 @@ pub const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20
 /// survives, so anyone who takes longer than 20s to answer can never grant the
 /// rule. `titan.rs` already made exactly this argument for its own elevation
 /// (`VC_REDIST_INSTALL_TIMEOUT`); this is the same treatment for the other two.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const UAC_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Deadline for commands that legitimately take a while (`docker compose up`,

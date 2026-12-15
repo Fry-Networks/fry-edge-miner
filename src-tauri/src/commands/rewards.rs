@@ -1,12 +1,19 @@
+#[cfg(feature = "desktop")]
 use crate::integrations::reward_model;
 use serde::Serialize;
+#[cfg(feature = "desktop")]
 use std::sync::atomic::Ordering;
 
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 const DEFAULT_BASE_REWARD: f64 = 0.0;
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 const DEFAULT_REWARD_AMOUNT: f64 = 0.0;
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 const DEFAULT_REWARD_TOKEN_ASA_ID: &str = "";
 const DEFAULT_REWARD_TOKEN_NAME: &str = "\u{2014}";
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 const DEFAULT_STAKE_TOKEN_ASA_ID: &str = "";
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 const DEFAULT_STAKE_TOKEN_NAME: &str = "\u{2014}";
 const SLOTS_PER_DAY: u32 = 144;
 
@@ -76,6 +83,7 @@ pub(crate) fn sanitize_non_negative(v: f64) -> f64 {
 /// `cached_base`     — the last cached `base_reward` value (0.0 = never warmed).
 /// `verified_present` — `cached_verified_status` has resolved at least once.
 /// `has_key`         — the device has a saved miner key (i.e. is/was registered).
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn readiness(
     config_present: bool,
     cached_base: f64,
@@ -92,7 +100,7 @@ fn readiness(
 /// Build a backward-compatible `RewardConfig` from `/versions/FEM` that supports
 /// both FRY 2.0 multi-token `reward_tokens` arrays (`fNODE`, `fVPN`, `tFRY`) and
 /// legacy scalar `reward_amount` / `reward_token_asa_id` / `reward_token_name`.
-pub(crate) fn build_reward_config_from_version(
+pub fn build_reward_config_from_version(
     info: &crate::api::types::VersionInfo,
 ) -> Option<crate::api::types::RewardConfig> {
     let valid_tokens: Vec<crate::api::types::RewardToken> = info
@@ -182,6 +190,7 @@ pub(crate) fn build_reward_config_from_version(
 
 /// Resolve per-token summaries from either `RewardConfig.reward_tokens` (multi-token)
 /// or scalar fields (backward-compatible single-token fallback).
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn resolve_reward_tokens(
     config: Option<&crate::api::types::RewardConfig>,
     base_reward: f64,
@@ -233,6 +242,53 @@ pub(crate) fn resolve_reward_tokens(
         amount,
         estimated_daily: sanitize_non_negative(amount * mult),
     }]
+}
+
+/// Load the 144 UTC PoC slots for `date` (defaulting to today's UTC date key so
+/// slot indices `0..143` align 1:1 with `poc::reporter::current_slot_number()`).
+pub fn load_poc_slots_for_date(
+    poc_cache: &crate::poc::cache::PocCache,
+    date: Option<String>,
+) -> Result<Vec<crate::poc::PocSlot>, String> {
+    let date = date.unwrap_or_else(crate::poc::cache::PocCache::utc_today);
+    let cached = poc_cache.load(&date).map_err(|e| e.to_string())?;
+
+    let mut by_index: std::collections::HashMap<u32, crate::poc::PocSlot> =
+        std::collections::HashMap::new();
+    for slot in cached {
+        by_index.insert(
+            slot.slot_number,
+            crate::poc::PocSlot {
+                slot_index: slot.slot_number,
+                data: slot.data,
+                online: slot.online,
+                mac_match: slot.mac_match,
+                pol: slot.pol,
+                poi: slot.poi,
+                poa: slot.poa,
+                tools_active: slot.tools_active,
+                tools_count: slot.tools_count,
+                multiplier: slot.multiplier,
+            },
+        );
+    }
+
+    let mut slots = Vec::with_capacity(SLOTS_PER_DAY as usize);
+    for i in 0..SLOTS_PER_DAY {
+        slots.push(by_index.remove(&i).unwrap_or(crate::poc::PocSlot {
+            slot_index: i,
+            data: false,
+            online: false,
+            mac_match: false,
+            pol: false,
+            poi: false,
+            poa: false,
+            tools_active: Vec::new(),
+            tools_count: 0,
+            multiplier: 0.0,
+        }));
+    }
+    Ok(slots)
 }
 
 #[cfg(test)]
@@ -614,53 +670,6 @@ pub async fn get_reward_summary(
         config_ready,
         stake_data_ready,
     })
-}
-
-/// Load the 144 UTC PoC slots for `date` (defaulting to today's UTC date key so
-/// slot indices `0..143` align 1:1 with `poc::reporter::current_slot_number()`).
-pub(crate) fn load_poc_slots_for_date(
-    poc_cache: &crate::poc::cache::PocCache,
-    date: Option<String>,
-) -> Result<Vec<crate::poc::PocSlot>, String> {
-    let date = date.unwrap_or_else(crate::poc::cache::PocCache::utc_today);
-    let cached = poc_cache.load(&date).map_err(|e| e.to_string())?;
-
-    let mut by_index: std::collections::HashMap<u32, crate::poc::PocSlot> =
-        std::collections::HashMap::new();
-    for slot in cached {
-        by_index.insert(
-            slot.slot_number,
-            crate::poc::PocSlot {
-                slot_index: slot.slot_number,
-                data: slot.data,
-                online: slot.online,
-                mac_match: slot.mac_match,
-                pol: slot.pol,
-                poi: slot.poi,
-                poa: slot.poa,
-                tools_active: slot.tools_active,
-                tools_count: slot.tools_count,
-                multiplier: slot.multiplier,
-            },
-        );
-    }
-
-    let mut slots = Vec::with_capacity(SLOTS_PER_DAY as usize);
-    for i in 0..SLOTS_PER_DAY {
-        slots.push(by_index.remove(&i).unwrap_or(crate::poc::PocSlot {
-            slot_index: i,
-            data: false,
-            online: false,
-            mac_match: false,
-            pol: false,
-            poi: false,
-            poa: false,
-            tools_active: Vec::new(),
-            tools_count: 0,
-            multiplier: 0.0,
-        }));
-    }
-    Ok(slots)
 }
 
 #[cfg(feature = "desktop")]

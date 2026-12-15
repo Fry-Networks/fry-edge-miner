@@ -9,12 +9,14 @@ use crate::supervisor::platform::BoundedOutput;
 use std::path::Path;
 
 use anyhow::Result;
+#[cfg(windows)]
 use tracing::{info, warn};
 
 pub const OLOSTEP_RULE_NAME: &str = "FEM-OlostepBrowser";
 
 /// Parse the `Program:` line out of `netsh advfirewall firewall show rule
 /// name=<n> verbose` output. Returns the bound program path, lowercased.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn parse_rule_program(netsh_output: &str) -> Option<String> {
     netsh_output.lines().find_map(|l| {
         let t = l.trim();
@@ -70,6 +72,7 @@ pub(crate) fn reconcile_commands(rule_name: &str, program: &str) -> Vec<Vec<Stri
 /// (v0.4.29 canary fix: `security_setup::run_hardening_elevated`) can verify
 /// a rule genuinely landed rather than trusting an elevated script's exit
 /// code alone.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn current_rule_program(rule_name: &str) -> Option<String> {
     let out = crate::supervisor::platform::command("netsh")
         .args([
@@ -93,12 +96,14 @@ pub(crate) fn current_rule_program(rule_name: &str) -> Option<String> {
 /// ASCII `'` (U+0027) plus Unicode `‘` (U+2018), `’` (U+2019), `‚` (U+201A),
 /// and `‛` (U+201B). Every one is a valid Windows NTFS path character and
 /// terminates a single-quoted PowerShell string unless doubled.
+#[cfg_attr(not(windows), allow(dead_code))]
 const PS_SINGLE_QUOTES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
 
 /// PowerShell single-quote escaping: doubles ALL 5 PowerShell single-quote
 /// delimiters (`'`, `\u{2018}`, `\u{2019}`, `\u{201A}`, `\u{201B}`), preventing
 /// CWE-78 string breakout and parse errors on NTFS paths containing curly or
 /// typographic quotes (e.g. `C:\Users\O’Brien\...`).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn ps_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
@@ -117,6 +122,7 @@ pub(crate) fn ps_quote(s: &str) -> String {
 /// Pure script builder for [`ensure_program_rules`]: returns `(inner, outer)`
 /// PowerShell scripts with full-argument `'program=...'` single-quoting and
 /// `-EncodedCommand` elevation framing.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn build_ensure_program_rules_scripts(
     rule_name: &str,
     program_str: &str,
@@ -188,7 +194,7 @@ pub fn ensure_program_rules(
     #[cfg(not(windows))]
     {
         let _ = (rule_name, program, purpose, trigger);
-        return Ok(());
+        Ok(())
     }
     #[cfg(windows)]
     {
@@ -276,7 +282,6 @@ pub fn delete_rules(
     #[cfg(not(windows))]
     {
         let _ = (rule_name, purpose, trigger);
-        return;
     }
     #[cfg(windows)]
     {
@@ -328,6 +333,7 @@ pub enum RuleVerdict {
 /// NAMES (Inbound, True, Allow, Any, Public), which Windows does not translate;
 /// netsh's labels and values are localized, so a netsh parse would never admit
 /// the rule on a non-English Windows. Any error exits 3 without `END`.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn rule_listing_script(rule_name: &str) -> String {
     let name = ps_quote(rule_name);
     format!(
@@ -348,6 +354,7 @@ pub(crate) fn rule_listing_script(rule_name: &str) -> String {
 /// `Get-NetFirewallRule` avoids 500+ N+1 CIM round-trips and keeps stdout
 /// well under 1 KB while still catching rules created manually (or via Windows
 /// Security Alert "Allow access") on non-English Windows where `netsh` is localized.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn rule_listing_by_program_script(program: &str) -> String {
     let norm = normalize_program(program);
     let leaf = norm
@@ -372,6 +379,7 @@ pub(crate) fn rule_listing_by_program_script(program: &str) -> String {
     )
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn rule_listing_by_program(program: &str) -> Option<String> {
     let out = crate::supervisor::platform::command("powershell")
         .args([
@@ -390,6 +398,7 @@ fn rule_listing_by_program(program: &str) -> Option<String> {
 /// D-C5-2: the listing `rule_verdict` reads. Unelevated — reading rules needs
 /// no admin — and bounded by PROBE_TIMEOUT. `None` when PowerShell failed or
 /// timed out.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn rule_listing(rule_name: &str) -> Option<String> {
     let out = crate::supervisor::platform::command("powershell")
         .args([
@@ -408,6 +417,7 @@ pub(crate) fn rule_listing(rule_name: &str) -> Option<String> {
 /// PURE (D-C5-2): does the listing hold an enabled inbound allow rule for
 /// `program` that covers every active network profile? Fails closed: a missing
 /// or cut-short listing is `Unreadable`, never `Admitted`.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn rule_verdict(listing: Option<&str>, program: &str) -> RuleVerdict {
     verdict_for(listing, program, "Inbound")
 }
@@ -415,10 +425,12 @@ pub(crate) fn rule_verdict(listing: Option<&str>, program: &str) -> RuleVerdict 
 /// PURE: the same check for the OUTBOUND allow rule hardening also installs.
 /// A rule of the wrong direction or action reads as `NotInboundAllow`, the one
 /// "right name, wrong kind" verdict.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn outbound_rule_verdict(listing: Option<&str>, program: &str) -> RuleVerdict {
     verdict_for(listing, program, "Outbound")
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn verdict_for(listing: Option<&str>, program: &str, wanted_dir: &str) -> RuleVerdict {
     let Some(listing) = listing else {
         return RuleVerdict::Unreadable;
@@ -475,6 +487,7 @@ fn verdict_for(listing: Option<&str>, program: &str, wanted_dir: &str) -> RuleVe
 }
 
 /// `Any`, or a list such as `Domain, Private` naming every active profile.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn profile_covers(profile: &str, active: &[&str]) -> bool {
     if profile.eq_ignore_ascii_case("Any") {
         return true;
@@ -488,6 +501,7 @@ fn profile_covers(profile: &str, active: &[&str]) -> bool {
 /// PURE (D-C5-2): a program path in the one spelling rule and binary are
 /// compared in. When the expanded path exists on disk, canonicalize it first
 /// so Windows 8.3 short paths (`FRYEDG~1`) match their full long paths.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn normalize_program(program: &str) -> String {
     let pre = normalize_program_with(program, |name| std::env::var(name).ok());
     if let Ok(canon) = std::fs::canonicalize(&pre) {
@@ -502,6 +516,7 @@ pub(crate) fn normalize_program(program: &str) -> String {
 /// NT/device prefixes (`\\?\UNC\`, `\\?\`, `\??\`, `\\.\`) normalized, `.`/`..`
 /// segments resolved, duplicate/trailing separators cleaned, and case folded,
 /// as Windows paths compare.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn normalize_program_with(program: &str, env: impl Fn(&str) -> Option<String>) -> String {
     let mut rest = program.trim().trim_matches('"').trim_matches('\'');
     let mut expanded = String::new();
@@ -576,6 +591,7 @@ fn normalize_program_with(program: &str, env: impl Fn(&str) -> Option<String>) -
 /// Native Win32 `netsh advfirewall firewall show rule ... verbose` parser.
 /// Used as a `0xe0434352`-safe fallback when PowerShell CIM (`Get-NetFirewallRule`)
 /// fails or crashes on a user's machine.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn netsh_rule_verdicts(netsh_output: &str, program: &str) -> (RuleVerdict, RuleVerdict) {
     let wanted = normalize_program(program);
     let mut blocks: Vec<Vec<(String, String)>> = Vec::new();
@@ -664,6 +680,7 @@ pub(crate) fn netsh_rule_verdicts(netsh_output: &str, program: &str) -> (RuleVer
     (eval_dir("Inbound"), eval_dir("Outbound"))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn netsh_show_rule(name_arg: &str) -> Option<String> {
     let out = crate::supervisor::platform::command("netsh")
         .args([
@@ -695,6 +712,7 @@ fn netsh_show_rule(name_arg: &str) -> Option<String> {
 /// rule on a Public network. `netsh` is consulted only when PowerShell was
 /// `Unreadable` or did not find a matching rule (`Missing`/`WrongProgram`/
 /// `NotInboundAllow`).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn combine_program_rule_verdicts(
     ps_named: (RuleVerdict, RuleVerdict),
     ps_by_prog: Option<(RuleVerdict, RuleVerdict)>,
@@ -748,7 +766,7 @@ pub fn verify_program_rules(rule_name: &str, program: &str) -> (RuleVerdict, Rul
     #[cfg(not(windows))]
     {
         let _ = (rule_name, program);
-        return (RuleVerdict::Admitted, RuleVerdict::Admitted);
+        (RuleVerdict::Admitted, RuleVerdict::Admitted)
     }
     #[cfg(windows)]
     {

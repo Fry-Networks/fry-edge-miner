@@ -27,6 +27,7 @@ use std::path::PathBuf;
 /// frontend, and a command that writes an arbitrary key into an arbitrary file
 /// under the partners root would be a much larger surface than the feature
 /// needs. An unknown id fails closed.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn secret_target(id: &str) -> Option<(PathBuf, &'static str)> {
     match id {
         "iagon" => Some((
@@ -47,6 +48,7 @@ fn secret_target(id: &str) -> Option<(PathBuf, &'static str)> {
 /// must not lose whatever else they put in it. A file that is absent, empty, or
 /// not a JSON object is replaced with a fresh object rather than refused, since
 /// the alternative is telling the user their own broken file blocks them.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn merge_secret(existing: Option<&str>, key: &str, value: &str) -> String {
     // Same BOM tolerance as Iagon's reader: PowerShell's `Set-Content
     // -Encoding utf8` and older Notepad prepend one, and serde rejects it.
@@ -120,6 +122,7 @@ pub(crate) fn sweep_stale_secret_temps(target: &std::path::Path) {
 }
 
 /// Merge `key = value` into the JSON file at `path` via temp + rename, sweeping first.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn save_secret_at(path: &std::path::Path, key: &str, value: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)

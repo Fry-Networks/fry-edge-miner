@@ -35,6 +35,7 @@ pub fn set_app_handle(handle: AppHandle) {
 }
 
 /// Subscribe to live events for headless WebSocket / SSE streaming.
+#[allow(dead_code)] // Public fem_core / fem-daemon API; desktop main.rs uses Tauri Emitter
 pub fn subscribe() -> broadcast::Receiver<BroadcastEvent> {
     bus().subscribe()
 }

@@ -1,6 +1,8 @@
 use serde::Serialize;
 
-use crate::integrations::docker_manager::{docker_status, status_user_message, DockerStatus};
+use crate::integrations::docker_manager::DockerStatus;
+#[cfg(feature = "desktop")]
+use crate::integrations::docker_manager::{docker_status, status_user_message};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SystemStatus {

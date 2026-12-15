@@ -443,6 +443,7 @@ pub fn classify_poc_response(result: &Result<String, ApiError>) -> PocSubmitVerd
 
 /// R39 + R6: Append a PoC slot to the local cache ONLY when the backend accepted it.
 /// Returns `Ok(true)` if appended, `Ok(false)` if suppressed due to rejection/unregistered key.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn record_poc_slot_if_accepted(
     cache: &crate::poc::cache::PocCache,
     slot: &ApiPocSlot,

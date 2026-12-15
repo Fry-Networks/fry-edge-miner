@@ -10,12 +10,14 @@ use tracing::{info, warn};
 
 use crate::config::store::ConfigStore;
 use crate::security_setup;
+#[cfg(windows)]
 use crate::supervisor::platform::BoundedOutput;
 use crate::supervisor::{ProcessInfo, Supervisor};
 
 /// Partner binaries that can outlive their supervisor entry — a crash, or a
 /// process left by a previous app run — and still hold the install tree open
 /// after every tracked process has been stopped.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 const ORPHAN_IMAGES: [&str; 1] = ["frynode.exe"];
 
 /// BUG 4c: purely supervisor-managed binaries to sweep for leftover
@@ -61,6 +63,7 @@ fn fem_roots() -> Vec<PathBuf> {
 /// Pure: is `exe_path` inside one of `roots`? Case-insensitive and
 /// separator-normalised, because Win32_Process reports whatever case and
 /// separators the process was started with.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn process_is_under(exe_path: &str, roots: &[PathBuf]) -> bool {
     let candidate = exe_path.trim();
     if candidate.is_empty() {
@@ -81,6 +84,7 @@ pub(crate) fn process_is_under(exe_path: &str, roots: &[PathBuf]) -> bool {
 
 /// Pure: the PowerShell that lists `<pid>|<ExecutablePath>` for the given
 /// images. Enumerating once and deciding in Rust keeps the decision testable.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn process_listing_script(images: &[&str]) -> String {
     let filter = images
         .iter()
@@ -94,6 +98,7 @@ pub(crate) fn process_listing_script(images: &[&str]) -> String {
 }
 
 /// Pure: which of the listed processes are ours to stop.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn select_orphan_pids(listing: &str, roots: &[PathBuf]) -> Vec<u32> {
     listing
         .lines()
@@ -112,7 +117,6 @@ fn kill_orphans_under(images: &[&str], roots: &[PathBuf], when: &str) {
     #[cfg(not(windows))]
     {
         let _ = (images, roots, when);
-        return;
     }
     #[cfg(windows)]
     {
@@ -163,6 +167,7 @@ pub fn kill_startup_orphans() {
 /// Settle time after the last partner process exits, before the updater
 /// replaces the install tree. Process exit and Windows releasing the file
 /// handle are not the same instant.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 const PARTNER_STOP_SETTLE: Duration = Duration::from_secs(2);
 
 /// BUG 1/2 ordering hazard: `release_install_tree` stops partner processes
@@ -196,11 +201,12 @@ pub fn restarts_suspended() -> bool {
 /// disk full, antivirus interference — the exact failure class BUG 1/2
 /// exists to defend against) permanently disabled every integration's
 /// restart capability for the rest of that running session.
-pub(crate) struct UpdateInProgressGuard {
+pub struct UpdateInProgressGuard {
     reset_on_drop: bool,
 }
 
 impl UpdateInProgressGuard {
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     fn arm() -> Self {
         UPDATE_IN_PROGRESS.store(true, Ordering::SeqCst);
         Self {
@@ -213,7 +219,7 @@ impl UpdateInProgressGuard {
     /// outlive this guard rather than resetting the instant this function
     /// returns, which would re-open a restart race during the jitter delay
     /// before the actual process restart fires.
-    pub(crate) fn keep_suspended_forever(mut self) {
+    pub fn keep_suspended_forever(mut self) {
         self.reset_on_drop = false;
     }
 }
@@ -268,6 +274,7 @@ pub fn evaluate_update_outcome(state: &UpdateState, current_version: &str) -> Up
     }
 }
 
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn write_update_state(path: &Path, state: &UpdateState) -> std::io::Result<()> {
     let json = serde_json::to_string_pretty(state)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -388,6 +395,7 @@ pub fn partner_stop_plan(processes: &[ProcessInfo]) -> Vec<String> {
 /// 10s per process waiting for it to exit, and a failure here is logged and
 /// then ignored — refusing to update at all is worse than risking the locked
 /// file the update might hit anyway (which is the pre-B7 behaviour).
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn stop_partner_processes(supervisor: &Arc<Mutex<Supervisor>>) -> Vec<String> {
     let mut sup = match supervisor.lock() {
         Ok(s) => s,
@@ -415,6 +423,7 @@ pub(crate) fn stop_partner_processes(supervisor: &Arc<Mutex<Supervisor>>) -> Vec
 ///
 /// `taskkill` exits non-zero when nothing matched the image name, which is the
 /// normal case and is success here — the precedent is `aem.rs`'s stop path.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn kill_orphan_partners() {
     kill_orphans_under(&ORPHAN_IMAGES[..], &fem_roots(), "pre-update");
 }
@@ -426,6 +435,7 @@ pub(crate) fn kill_orphan_partners() {
 ///
 /// ManagedProcess::stop blocks up to 10s per process, so both halves run
 /// under block_in_place rather than directly on an async worker.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) async fn release_install_tree(supervisor: &Arc<Mutex<Supervisor>>) -> Vec<String> {
     // C1 review fix: flag lifecycle is now owned by `UpdateInProgressGuard`,
     // constructed by `prepare_for_update_install` (this fn's only caller)
@@ -500,6 +510,7 @@ pub fn parse_msi_uninstall_json(json: &str) -> Option<MsiUninstallEntry> {
 /// BUG 10/RC1: the registry sweep spans two Uninstall hives and every
 /// installed program. On a well-used machine that genuinely exceeds the 20 s
 /// generic probe budget, and a timeout used to read as "no MSI installed".
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const MSI_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Three-state MSI ownership probe. "Could not tell" MUST be distinguishable
@@ -512,6 +523,7 @@ pub enum MsiProbe {
     Inconclusive(String),
 }
 
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) enum MsiGate {
     Proceed,
     Blocked(String),
@@ -519,6 +531,7 @@ pub(crate) enum MsiGate {
 
 /// PURE: classify the probe's raw result. Only a CLEAN exit that parsed to no
 /// entry is `NotFound`; everything else is `Inconclusive`.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn msi_probe_outcome(exit_code: Option<i32>, stdout: &str) -> MsiProbe {
     match exit_code {
         Some(0) => match parse_msi_uninstall_json(stdout) {
@@ -534,6 +547,7 @@ pub(crate) fn msi_probe_outcome(exit_code: Option<i32>, stdout: &str) -> MsiProb
 
 /// PURE: fail CLOSED. An update may only proceed when we can PROVE this install
 /// is not MSI-owned.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn msi_gate(probe: MsiProbe) -> MsiGate {
     match probe {
         MsiProbe::NotFound => MsiGate::Proceed,
@@ -550,6 +564,7 @@ pub(crate) fn msi_gate(probe: MsiProbe) -> MsiGate {
 /// PURE: the uninstall command with the flags the NSIS template omits — `/qn`
 /// and `REBOOT=ReallySuppress` are exactly what stop the machine rebooting
 /// mid-uninstall, which is how the reported incident ended.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn msi_remediation_command(uninstall_string: &str) -> String {
     let base = uninstall_string.trim();
     if base.to_lowercase().contains("/qn") {
@@ -567,7 +582,7 @@ pub(crate) fn msi_remediation_command(uninstall_string: &str) -> String {
 pub fn probe_msi_ownership() -> MsiProbe {
     #[cfg(not(windows))]
     {
-        return MsiProbe::NotFound;
+        MsiProbe::NotFound
     }
     #[cfg(windows)]
     {
@@ -609,6 +624,7 @@ pub enum PrepareOutcome {
 /// release the install tree (stops partners, suspends restarts) → back up
 /// the binaries about to be overwritten → persist the from/to state so the
 /// next launch can confirm the update actually landed.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) async fn prepare_for_update_install(
     supervisor: &Arc<Mutex<Supervisor>>,
     config: &Arc<ConfigStore>,
@@ -897,6 +913,7 @@ async fn check_and_install_update(
 /// Compute per-device jitter (0–10 minutes) using install_id hash.
 /// Falls back to SystemTime nanos if install_id not available.
 /// Returns jitter in seconds.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn compute_jitter_secs(config: &Arc<ConfigStore>) -> u64 {
     const MAX_JITTER_SECS: u64 = 600; // 10 minutes
 

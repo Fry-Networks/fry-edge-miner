@@ -46,6 +46,7 @@ impl PocCache {
     }
 
     /// Append a submitted slot to today's UTC JSONL file.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn append(&self, slot: &ApiPocSlot) -> Result<()> {
         self.append_at(Utc::now(), slot)
     }

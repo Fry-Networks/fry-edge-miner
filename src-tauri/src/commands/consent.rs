@@ -9,9 +9,11 @@
 //! durable record, and the UI reads the audited wording from here rather than
 //! keeping its own copy that could drift out of step with what gets recorded.
 
+#[cfg(feature = "desktop")]
 use crate::integrations::pawns::{self, PawnsIntegration};
 
 /// The only integration with a consent requirement today.
+#[cfg(feature = "desktop")]
 const CONSENT_INTEGRATION_ID: &str = "pawns";
 
 /// What the UI needs to decide whether to prompt, and what to show if it does.
@@ -30,6 +32,7 @@ pub struct ConsentStatus {
     pub recorded_at: Option<String>,
 }
 
+#[cfg(feature = "desktop")]
 fn ensure_consent_integration(integration_id: &str) -> Result<(), String> {
     if integration_id != CONSENT_INTEGRATION_ID {
         return Err("Consent is only tracked for the Pawns.app integration".to_string());

@@ -7,6 +7,7 @@ use serde::Serialize;
 use crate::api::types::InstallationHeartbeat;
 
 /// Walk an error's source chain into a single diagnostic string.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn format_error_chain(err: &dyn std::error::Error) -> String {
     let mut msg = err.to_string();
     let mut source = err.source();
@@ -68,6 +69,7 @@ pub fn take_last_registration_unregistered_reason() -> Option<String> {
         .and_then(|mut g| g.take())
 }
 
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 fn clear_reporting_unregistered_state(
     reporting_status: &std::sync::Arc<std::sync::RwLock<crate::api::types::ReportingStatus>>,
     registered: bool,
@@ -600,6 +602,7 @@ pub fn should_clear_local(api_ok: bool, force: bool) -> bool {
     api_ok || force
 }
 
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) fn clear_local_identity_in(
     store: &crate::config::store::ConfigStore,
     api_client: &crate::api::client::ApiClient,

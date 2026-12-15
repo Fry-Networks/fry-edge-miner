@@ -86,6 +86,7 @@ pub fn is_unc(path: &str) -> bool {
 }
 
 /// Requires the `X:\` shape — i.e. exactly what `probe_disk_gb` can read.
+#[cfg_attr(unix, allow(dead_code))]
 pub fn has_drive_letter(path: &str) -> bool {
     crate::system_info::drive_letter(Path::new(path.trim())).is_some()
 }
@@ -94,6 +95,7 @@ pub fn has_drive_letter(path: &str) -> bool {
 ///
 /// The boundary check matters: `...\Fry Edge Miner Data` must NOT be treated as
 /// living inside `...\Fry Edge Miner`.
+#[cfg_attr(unix, allow(dead_code))]
 pub fn is_inside_install_dir(candidate: &str, install_dir: &Path) -> bool {
     fn norm(s: &str) -> String {
         s.trim()
@@ -145,6 +147,7 @@ pub fn storage_root_for(user_path: &str) -> PathBuf {
 }
 
 /// All the pure rules, in the order the user should hear about them.
+#[cfg_attr(unix, allow(dead_code))]
 pub fn validate_pure(user_path: &str, install_dir: &Path) -> Result<(), StorageDirError> {
     let p = user_path.trim();
     if is_unc(p) {
@@ -162,6 +165,7 @@ pub fn validate_pure(user_path: &str, install_dir: &Path) -> Result<(), StorageD
 }
 
 /// POSIX component-boundary-aware containment check (case-sensitive).
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn is_inside_install_dir_posix(candidate: &str, install_dir: &Path) -> bool {
     fn norm_posix(s: &str) -> String {
         let trimmed = s.trim();
@@ -182,6 +186,7 @@ pub fn is_inside_install_dir_posix(candidate: &str, install_dir: &Path) -> bool 
 
 /// POSIX storage path validation (Linux/macOS): accepts absolute `/...` paths,
 /// rejects empty/relative/NUL paths, UNC `//server/share`, and paths inside `install_dir`.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn validate_pure_posix(user_path: &str, install_dir: &Path) -> Result<(), StorageDirError> {
     let p = user_path.trim();
     if p.is_empty() || p.contains('\0') {
