@@ -1,6 +1,6 @@
 services:
   fry-edge-miner:
-    image: frynetworks/fry-edge-miner:latest
+    image: ghcr.io/fry-networks/fry-edge-miner:${FEM_VERSION:-0.4.48}
     build:
       context: ..
       dockerfile: docker/Dockerfile
