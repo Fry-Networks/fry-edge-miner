@@ -166,9 +166,7 @@ pub async fn attempt_registration_completion(
         miner_code: Some("FEM".to_string()),
         software_version_installed: Some(env!("CARGO_PKG_VERSION").to_string()),
         poc_version_installed: Some("1.0.0".to_string()),
-        hostname: std::env::var("COMPUTERNAME")
-            .ok()
-            .or_else(|| std::env::var("HOSTNAME").ok()),
+        hostname: crate::instance::effective_hostname(),
         os: Some(std::env::consts::OS.to_string()),
         is_installed: Some(true),
         device_name: cfg.device_name.clone(),
@@ -444,9 +442,7 @@ pub async fn register_device(
         miner_code: Some("FEM".to_string()),
         software_version_installed: Some(env!("CARGO_PKG_VERSION").to_string()),
         poc_version_installed: Some("1.0.0".to_string()),
-        hostname: std::env::var("COMPUTERNAME")
-            .ok()
-            .or_else(|| std::env::var("HOSTNAME").ok()),
+        hostname: crate::instance::effective_hostname(),
         os: Some(std::env::consts::OS.to_string()),
         is_installed: Some(true),
         device_name: cfg.device_name.clone(),
@@ -765,9 +761,7 @@ pub async fn attempt_device_token_migration(
         miner_code: Some("FEM".to_string()),
         software_version_installed: Some(env!("CARGO_PKG_VERSION").to_string()),
         poc_version_installed: Some("1.0.0".to_string()),
-        hostname: std::env::var("COMPUTERNAME")
-            .ok()
-            .or_else(|| std::env::var("HOSTNAME").ok()),
+        hostname: crate::instance::effective_hostname(),
         os: Some(std::env::consts::OS.to_string()),
         is_installed: Some(true),
         device_name: cfg.device_name.clone(),
@@ -953,9 +947,7 @@ pub async fn attempt_token_recovery(
         miner_code: Some("FEM".to_string()),
         software_version_installed: Some(env!("CARGO_PKG_VERSION").to_string()),
         poc_version_installed: Some("1.0.0".to_string()),
-        hostname: std::env::var("COMPUTERNAME")
-            .ok()
-            .or_else(|| std::env::var("HOSTNAME").ok()),
+        hostname: crate::instance::effective_hostname(),
         os: Some(std::env::consts::OS.to_string()),
         is_installed: Some(true),
         device_name: cfg.device_name.clone(),
@@ -1634,9 +1626,7 @@ pub async fn attempt_version_change_heartbeat(
                 miner_code: Some("FEM".to_string()),
                 software_version_installed: Some(current_version.to_string()),
                 poc_version_installed: Some("1.0.0".to_string()),
-                hostname: std::env::var("COMPUTERNAME")
-                    .ok()
-                    .or_else(|| std::env::var("HOSTNAME").ok()),
+                hostname: crate::instance::effective_hostname(),
                 os: Some(std::env::consts::OS.to_string()),
                 is_installed: Some(true),
                 device_name: cfg.device_name.clone(),

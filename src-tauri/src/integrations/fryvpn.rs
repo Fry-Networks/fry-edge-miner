@@ -18,8 +18,20 @@ static LAST_WORKING_ALGOD_SERVER: Mutex<Option<String>> = Mutex::new(None);
 /// The preferred port frynode is started on (`-api-port`) and the one FEM probes.
 const FRYNODE_API_PORT: u16 = 8088;
 const FRYNODE_API_PORT_FALLBACK_MAX: u16 = 8120;
-static ACTIVE_API_PORT: AtomicU16 = AtomicU16::new(FRYNODE_API_PORT);
+static ACTIVE_API_PORT: AtomicU16 = AtomicU16::new(0);
 const FRYNODE_VERSION: &str = "0.1.0";
+
+/// Upper bound of the fallback port range for `preferred_port`.
+/// Single-instance default (`8088`) preserves `FRYNODE_API_PORT_FALLBACK_MAX` (`8120`);
+/// multi-instance or overridden ports probe `preferred + 1..=preferred + 32`
+/// instead of an inverted empty range against `8120`.
+pub fn api_port_fallback_max(preferred_port: u16) -> u16 {
+    if preferred_port == FRYNODE_API_PORT {
+        FRYNODE_API_PORT_FALLBACK_MAX
+    } else {
+        preferred_port.saturating_add(32)
+    }
+}
 
 /// R7: Production off-chain no-ALGO mining mode.
 ///
@@ -55,8 +67,19 @@ pub(crate) fn is_offchain_no_algo_mode() -> bool {
     OFFCHAIN_NO_ALGO_MODE.load(Ordering::SeqCst)
 }
 
+pub fn resolve_active_api_port(stored: u16, preferred: u16) -> u16 {
+    if stored == 0 {
+        preferred
+    } else {
+        stored
+    }
+}
+
 pub(crate) fn active_api_port() -> u16 {
-    ACTIVE_API_PORT.load(Ordering::Relaxed)
+    resolve_active_api_port(
+        ACTIVE_API_PORT.load(Ordering::Relaxed),
+        preferred_api_port(),
+    )
 }
 
 fn preferred_api_port() -> u16 {
@@ -64,7 +87,17 @@ fn preferred_api_port() -> u16 {
         .ok()
         .and_then(|s| s.trim().parse::<u16>().ok())
         .filter(|&p| p > 0)
+        .or_else(|| crate::instance::active_instance().map(|rt| rt.ports.frynode_api_port))
         .unwrap_or(FRYNODE_API_PORT)
+}
+
+fn preferred_wg_port() -> u16 {
+    std::env::var("FRYNODE_WG_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .or_else(|| crate::instance::active_instance().map(|rt| rt.ports.frynode_wg_port))
+        .unwrap_or(51820)
 }
 
 /// Select the preferred API port if free, otherwise the first free port in `fallback_range`.
@@ -1502,11 +1535,10 @@ impl FryVpnIntegration {
         } else {
             tokio::task::spawn_blocking(move || {
                 let fallback_start = preferred_port.saturating_add(1);
-                select_api_port(
-                    preferred_port,
-                    fallback_start..=FRYNODE_API_PORT_FALLBACK_MAX,
-                    |p| super::port_conflict::probe(p) == super::port_conflict::PortState::Free,
-                )
+                let fallback_max = api_port_fallback_max(preferred_port);
+                select_api_port(preferred_port, fallback_start..=fallback_max, |p| {
+                    super::port_conflict::probe(p) == super::port_conflict::PortState::Free
+                })
             })
             .await
             .ok()
@@ -1552,7 +1584,7 @@ impl FryVpnIntegration {
             "-api-port".to_string(),
             api_port.to_string(),
             "-wg-port".to_string(),
-            "51820".to_string(),
+            preferred_wg_port().to_string(),
             "-region".to_string(),
             Self::region(),
             "-capacity-mbps".to_string(),
@@ -1564,7 +1596,7 @@ impl FryVpnIntegration {
         // against its working directory, so changing the storage root gave the
         // node a brand new Algorand account.
         let offchain_no_algo = is_offchain_no_algo_mode();
-        let identity_dir = if offchain_no_algo {
+        let base_identity_dir = if offchain_no_algo {
             // R7: isolated off-chain identity directory so previously funded
             // `node-identity/account.txt` balances can NEVER be spent by frynode.
             offchain_node_identity_dir(&super::download::default_partners_base_dir())
@@ -1584,6 +1616,21 @@ impl FryVpnIntegration {
                 );
             }
             anchored
+        };
+        // R23: In multi-instance mode, anchor each instance's frynode identity
+        // under its immutable instance config_dir (never movable by storage_dir
+        // preference and strictly isolated across sibling instances).
+        let identity_dir = match crate::instance::active_instance() {
+            Some(inst) => inst
+                .paths
+                .config_dir
+                .join("fryvpn")
+                .join(if offchain_no_algo {
+                    "node-identity-offchain"
+                } else {
+                    "node-identity"
+                }),
+            None => base_identity_dir,
         };
         args.push("-identity-dir".to_string());
         args.push(identity_dir.to_string_lossy().into_owned());
@@ -1780,7 +1827,7 @@ impl Integration for FryVpnIntegration {
             sup.stop_integration("fryvpn")
                 .map_err(|e| anyhow::anyhow!("Failed to stop frynode: {}", e))?;
         }
-        ACTIVE_API_PORT.store(FRYNODE_API_PORT, Ordering::Relaxed);
+        ACTIVE_API_PORT.store(0, Ordering::Relaxed);
         info!("Fry dVPN stopped");
         Ok(())
     }
@@ -1994,9 +2041,10 @@ impl Integration for FryVpnIntegration {
                 }
                 ref state => {
                     let preferred = preferred_api_port();
+                    let fallback_max = api_port_fallback_max(preferred);
                     let fallback_free = select_api_port(
                         preferred,
-                        preferred.saturating_add(1)..=FRYNODE_API_PORT_FALLBACK_MAX,
+                        preferred.saturating_add(1)..=fallback_max,
                         |p| super::port_conflict::probe(p) == super::port_conflict::PortState::Free,
                     );
                     if fallback_free.is_none() {

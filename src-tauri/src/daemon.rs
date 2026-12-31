@@ -99,12 +99,23 @@ impl DaemonConfig {
     }
 }
 
+/// Optional multi-instance overrides passed alongside `DaemonConfig` without
+/// breaking single-instance `DaemonConfig` struct literals.
+#[derive(Debug, Clone, Default)]
+pub struct DaemonInstanceOptions {
+    pub instance_id: Option<String>,
+    pub network: crate::instance::InstanceNetwork,
+    pub hostname: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct DaemonApp {
     pub state: Arc<AppState>,
     pub ui_dir: PathBuf,
     pub dry_run_poc: bool,
     pub autostart_partners: bool,
+    pub instance: Option<crate::instance::InstanceRuntime>,
+    _instance_lock: Arc<Option<crate::instance::InstanceLock>>,
     shutdown_tx: Arc<watch::Sender<bool>>,
 }
 
@@ -190,6 +201,35 @@ pub struct HealthResponse {
     pub utc_date: String,
     pub utc_slot: u32,
     pub ui_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    pub keychain_service: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InstanceView {
+    pub multi_instance: bool,
+    pub instance_id: Option<String>,
+    pub machine_id: Option<String>,
+    pub hardware_uuid: Option<String>,
+    pub hostname: Option<String>,
+    pub serial_number: Option<String>,
+    pub telemetry_id: Option<String>,
+    pub mac_address: Option<String>,
+    pub bind_ip: Option<String>,
+    pub bind_interface: Option<String>,
+    pub external_ip: Option<String>,
+    pub docker_network: Option<String>,
+    pub keychain_service: String,
+    pub config_dir: String,
+    pub data_dir: String,
+    pub ports: crate::instance::InstancePorts,
 }
 
 #[derive(Debug, Serialize)]
@@ -211,16 +251,66 @@ pub struct ToggleRequest {
 
 /// Initialize the headless `AppState` and register all FEM partner integrations.
 pub fn init_daemon_app(cfg: &DaemonConfig) -> anyhow::Result<DaemonApp> {
-    std::fs::create_dir_all(&cfg.config_dir)?;
-    let log_dir = cfg.config_dir.join("logs");
-    std::fs::create_dir_all(&log_dir)?;
+    init_daemon_app_with_instance(cfg, None)
+}
 
-    let config_store = Arc::new(ConfigStore::new(cfg.config_dir.clone(), None));
+/// Initialize the headless `AppState` with optional R23 multi-instance isolation.
+pub fn init_daemon_app_with_instance(
+    cfg: &DaemonConfig,
+    instance_opts: Option<&DaemonInstanceOptions>,
+) -> anyhow::Result<DaemonApp> {
+    let (resolved_instance, instance_lock, effective_config_dir, effective_log_dir, effective_data) =
+        if let Some(id) = instance_opts.and_then(|o| o.instance_id.as_deref()) {
+            // Avoid nesting `instances/<id>/instances/<id>` when callers pass
+            // `--config-dir <root>/instances/<id>/config`.
+            let parent = cfg
+                .config_dir
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| cfg.config_dir.clone());
+            let base_root = if parent.file_name().and_then(|n| n.to_str()) == Some(id)
+                && parent
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some("instances")
+            {
+                parent
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or(parent)
+            } else {
+                parent
+            };
+            let opts = instance_opts.unwrap();
+            let rt = crate::instance::InstanceRuntime::initialize(
+                &base_root,
+                id,
+                Some(cfg.config_dir.clone()),
+                cfg.data_dir.clone(),
+                opts.network.clone(),
+                opts.hostname.as_deref(),
+            )?;
+            let lock = crate::instance::InstanceLock::acquire(&rt.paths.run_dir, &rt.id)?;
+            let cfg_dir = rt.paths.config_dir.clone();
+            let log_dir = rt.paths.log_dir.clone();
+            let data_dir = Some(rt.paths.data_dir.clone());
+            (Some(rt), Some(lock), cfg_dir, log_dir, data_dir)
+        } else {
+            let cfg_dir = cfg.config_dir.clone();
+            let log_dir = cfg.config_dir.join("logs");
+            (None, None, cfg_dir, log_dir, cfg.data_dir.clone())
+        };
+
+    std::fs::create_dir_all(&effective_config_dir)?;
+    std::fs::create_dir_all(&effective_log_dir)?;
+
+    let config_store = Arc::new(ConfigStore::new(effective_config_dir.clone(), None));
     let loaded = config_store.get();
 
     // Respect explicit data_dir override (validated via POSIX/platform rules) or saved storage_dir.
-    let effective_storage = cfg
-        .data_dir
+    let effective_storage = effective_data
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned())
         .or_else(|| loaded.storage_dir.clone());
@@ -250,26 +340,38 @@ pub fn init_daemon_app(cfg: &DaemonConfig) -> anyhow::Result<DaemonApp> {
         crate::integrations::fryvpn::production_offchain_no_algo_default(),
     );
 
-    let api_client = Arc::new(ApiClient::new(
-        loaded.api_base_url.clone(),
-        loaded.effective_api_token(),
-    ));
-    let supervisor = Arc::new(Mutex::new(Supervisor::new(log_dir.clone())));
-    let poc_cache = Arc::new(PocCache::new(&cfg.config_dir));
+    let (bind_ip, bind_iface) = resolved_instance
+        .as_ref()
+        .map(|rt| (rt.network.bind_ip, rt.network.bind_interface.as_deref()))
+        .unwrap_or((None, None));
+    let api_client = Arc::new(
+        ApiClient::new_with_network(
+            loaded.api_base_url.clone(),
+            loaded.effective_api_token(),
+            bind_ip,
+            bind_iface,
+        )
+        .unwrap_or_else(|e| {
+            warn!(error = %e, "Source-bound HTTP client init failed — falling back to default client");
+            ApiClient::new(loaded.api_base_url.clone(), loaded.effective_api_token())
+        }),
+    );
+    let supervisor = Arc::new(Mutex::new(Supervisor::new(effective_log_dir.clone())));
+    let poc_cache = Arc::new(PocCache::new(&effective_config_dir));
 
     let mut reg = IntegrationRegistry::new();
     reg.register(Arc::new(FryVpnIntegration {
         config: config_store.clone(),
         api_client: api_client.clone(),
         supervisor: supervisor.clone(),
-        log_dir: log_dir.clone(),
+        log_dir: effective_log_dir.clone(),
     }));
     reg.register(Arc::new(AemIntegration::default()));
     reg.register(Arc::new(MysteriumIntegration {
         api_client: api_client.clone(),
         config: config_store.clone(),
         supervisor: supervisor.clone(),
-        log_dir: log_dir.clone(),
+        log_dir: effective_log_dir.clone(),
     }));
     reg.register(Arc::new(DiiiscoIntegration {
         api_client: api_client.clone(),
@@ -278,7 +380,7 @@ pub fn init_daemon_app(cfg: &DaemonConfig) -> anyhow::Result<DaemonApp> {
     reg.register(Arc::new(SpaceAcresIntegration::default()));
     reg.register(Arc::new(TitanIntegration {
         supervisor: supervisor.clone(),
-        log_dir: log_dir.clone(),
+        log_dir: effective_log_dir.clone(),
     }));
     reg.register(Arc::new(IagonIntegration {
         supervisor: supervisor.clone(),
@@ -326,6 +428,8 @@ pub fn init_daemon_app(cfg: &DaemonConfig) -> anyhow::Result<DaemonApp> {
         ui_dir: cfg.ui_dir.clone(),
         dry_run_poc: cfg.dry_run_poc,
         autostart_partners: cfg.autostart_partners,
+        instance: resolved_instance,
+        _instance_lock: Arc::new(instance_lock),
         shutdown_tx: Arc::new(shutdown_tx),
     })
 }
@@ -335,6 +439,7 @@ pub fn build_router(app: DaemonApp) -> Router {
     Router::new()
         .route("/health", get(handle_health))
         .route("/api/health", get(handle_health))
+        .route("/api/instance", get(handle_instance))
         .route("/api/capabilities", get(handle_capabilities))
         .route("/api/config", get(handle_config))
         .route("/api/integrations", get(handle_integrations))
@@ -391,7 +496,73 @@ async fn handle_health(State(app): State<DaemonApp>) -> Json<HealthResponse> {
         utc_date: utc_date_key(now),
         utc_slot: slot_number_for(now),
         ui_available,
+        instance_id: app.instance.as_ref().map(|i| i.id.clone()),
+        mac_address: app
+            .instance
+            .as_ref()
+            .map(|i| i.identity.mac_address.clone()),
+        bind_ip: app
+            .instance
+            .as_ref()
+            .and_then(|i| i.network.bind_ip.map(|ip| ip.to_string())),
+        hostname: app.instance.as_ref().map(|i| i.identity.hostname.clone()),
+        keychain_service: app
+            .instance
+            .as_ref()
+            .map(|i| i.identity.keychain_service.clone())
+            .unwrap_or_else(|| crate::instance::DEFAULT_KEYCHAIN_SERVICE.to_string()),
     })
+}
+
+async fn handle_instance(State(app): State<DaemonApp>) -> Json<InstanceView> {
+    if let Some(ref rt) = app.instance {
+        Json(InstanceView {
+            multi_instance: true,
+            instance_id: Some(rt.id.clone()),
+            machine_id: Some(rt.identity.machine_id.clone()),
+            hardware_uuid: Some(rt.identity.hardware_uuid.clone()),
+            hostname: Some(rt.identity.hostname.clone()),
+            serial_number: Some(rt.identity.serial_number.clone()),
+            telemetry_id: Some(rt.identity.telemetry_id.clone()),
+            mac_address: Some(rt.identity.mac_address.clone()),
+            bind_ip: rt.network.bind_ip.map(|ip| ip.to_string()),
+            bind_interface: rt.network.bind_interface.clone(),
+            external_ip: rt.network.external_ip.clone(),
+            docker_network: rt.network.docker_network.clone(),
+            keychain_service: rt.identity.keychain_service.clone(),
+            config_dir: rt.paths.config_dir.to_string_lossy().into_owned(),
+            data_dir: rt.paths.data_dir.to_string_lossy().into_owned(),
+            ports: rt.ports,
+        })
+    } else {
+        let cfg_dir = app
+            .state
+            .config
+            .primary_path()
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Json(InstanceView {
+            multi_instance: false,
+            instance_id: None,
+            machine_id: None,
+            hardware_uuid: None,
+            hostname: crate::instance::effective_hostname_for(None),
+            serial_number: None,
+            telemetry_id: None,
+            mac_address: None,
+            bind_ip: None,
+            bind_interface: None,
+            external_ip: None,
+            docker_network: None,
+            keychain_service: crate::instance::DEFAULT_KEYCHAIN_SERVICE.to_string(),
+            config_dir: cfg_dir,
+            data_dir: crate::integrations::download::partners_base_dir()
+                .to_string_lossy()
+                .into_owned(),
+            ports: crate::instance::InstancePorts::for_instance(None),
+        })
+    }
 }
 
 async fn handle_capabilities() -> Json<CapabilitiesResponse> {

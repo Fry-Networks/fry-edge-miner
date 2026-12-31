@@ -49,22 +49,43 @@ mod updater_auto_scope_tests;
 /// launch (`kill_startup_orphans` runs from main.rs at every start) and before
 /// every update. The Done-when is explicit: FEM stops only processes whose
 /// image path is under its own directories.
-fn fem_roots() -> Vec<PathBuf> {
+/// Resolve the process-sweep roots for orphan cleanup.
+///
+/// In single-instance mode, covers both FEM's own install tree (`exe_parent`)
+/// and `partners_dir`. In multi-instance mode, sibling instances share the
+/// install tree (e.g. `resources/frynode.exe`), so restricting roots strictly
+/// to this instance's isolated `partners_dir` prevents startup or pre-update
+/// orphan sweeps from killing sibling instances' partner binaries.
+pub fn fem_roots_for(
+    exe_parent: Option<PathBuf>,
+    partners_dir: PathBuf,
+    is_multi_instance: bool,
+) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            roots.push(dir.to_path_buf());
+    if !is_multi_instance {
+        if let Some(dir) = exe_parent {
+            roots.push(dir);
         }
     }
-    roots.push(crate::integrations::download::partners_base_dir());
+    roots.push(partners_dir);
     roots
+}
+
+fn fem_roots() -> Vec<PathBuf> {
+    let exe_parent = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.to_path_buf()));
+    fem_roots_for(
+        exe_parent,
+        crate::integrations::download::partners_base_dir(),
+        crate::instance::active_instance().is_some(),
+    )
 }
 
 /// Pure: is `exe_path` inside one of `roots`? Case-insensitive and
 /// separator-normalised, because Win32_Process reports whatever case and
 /// separators the process was started with.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn process_is_under(exe_path: &str, roots: &[PathBuf]) -> bool {
+pub fn process_is_under(exe_path: &str, roots: &[PathBuf]) -> bool {
     let candidate = exe_path.trim();
     if candidate.is_empty() {
         return false;

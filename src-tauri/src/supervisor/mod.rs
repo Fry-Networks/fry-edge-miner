@@ -73,13 +73,25 @@ impl Supervisor {
         // `mkdir node-identity: Access is denied`.
         let working_dir =
             process::working_dir_for(id, &crate::integrations::download::partners_base_dir());
+        let mut owned_env: Vec<(String, String)> = crate::instance::active_instance()
+            .map(|rt| crate::instance::sidecar_env_for(rt, id))
+            .unwrap_or_default();
+        // Caller-supplied env entries override instance defaults (e.g. explicit secrets/flags).
+        for (k, v) in env {
+            owned_env.retain(|(ek, _)| ek != k);
+            owned_env.push(((*k).to_string(), (*v).to_string()));
+        }
+        let merged_env: Vec<(&str, &str)> = owned_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
         let process = ManagedProcess::spawn_full(
             id,
             command,
             args,
             &integration_log_dir,
             Some(working_dir.as_path()),
-            env,
+            &merged_env,
         )?;
         info!(integration = id, pid = process.pid(), "Integration started");
         // D1: the replaced entry (if any) is dropped here; its record goes with it.

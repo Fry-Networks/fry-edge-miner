@@ -15,6 +15,27 @@ mod diiisco_node_key;
 #[path = "diiisco_rebuild.rs"]
 mod diiisco_rebuild;
 
+#[cfg_attr(feature = "desktop", allow(dead_code))]
+pub fn image_repo_for(instance_id: Option<&str>) -> String {
+    diiisco_rebuild::image_repo_for(instance_id)
+}
+
+#[cfg_attr(feature = "desktop", allow(dead_code))]
+pub fn image_ref_for(instance_id: Option<&str>, tag: &str) -> String {
+    diiisco_rebuild::image_ref_for(instance_id, tag)
+}
+
+#[cfg_attr(feature = "desktop", allow(dead_code))]
+pub fn latest_ref_for(instance_id: Option<&str>) -> String {
+    diiisco_rebuild::latest_ref_for(instance_id)
+}
+
+pub fn compose_project_for_instance(
+    inst: Option<&crate::instance::InstanceRuntime>,
+) -> Option<String> {
+    inst.map(|rt| crate::instance::compose_project_for("fem-diiisco", Some(&rt.id)))
+}
+
 const HEALTH_URL: &str = "http://localhost:8181/health";
 
 /// What the node-health HTTP request came back with.
@@ -39,10 +60,109 @@ fn node_container_ps_args() -> Vec<&'static str> {
     ]
 }
 
+/// Effective Diiisco host port (8181 in single-instance mode; instance-scoped in multi-instance mode).
+fn effective_diiisco_port_for(inst: Option<&crate::instance::InstanceRuntime>) -> u16 {
+    std::env::var("DIIISCO_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .or_else(|| inst.map(|rt| rt.ports.diiisco_port))
+        .unwrap_or(8181)
+}
+
+fn effective_diiisco_port() -> u16 {
+    effective_diiisco_port_for(crate::instance::active_instance())
+}
+
+fn effective_diiisco_health_url() -> String {
+    if let Some(inst) = crate::instance::active_instance() {
+        return format!(
+            "http://{}:{}/health",
+            inst.local_http_host(),
+            effective_diiisco_port()
+        );
+    }
+    HEALTH_URL.to_string()
+}
+
+fn effective_diiisco_probe_url() -> String {
+    if let Some(inst) = crate::instance::active_instance() {
+        return format!(
+            "http://{}:{}/v1/models",
+            inst.local_http_host(),
+            effective_diiisco_port()
+        );
+    }
+    PROBE_URL.to_string()
+}
+
+pub fn effective_compose_yaml_from(
+    raw_base: &str,
+    inst: Option<&crate::instance::InstanceRuntime>,
+) -> String {
+    let base = raw_base.replace("\r\n", "\n");
+    let Some(inst) = inst else {
+        return base;
+    };
+    let id = &inst.id;
+    let host = inst.local_http_host();
+    let port = effective_diiisco_port_for(Some(inst));
+    let image_repo = diiisco_rebuild::image_repo_for(Some(id));
+    base.replace(
+        "container_name: diiisco-ollama-init",
+        &format!("container_name: diiisco-ollama-init-{id}"),
+    )
+    .replace(
+        "container_name: diiisco-ollama\n",
+        &format!(
+            "container_name: diiisco-ollama-{id}\n    networks:\n      default:\n        aliases:\n          - diiisco-ollama\n"
+        ),
+    )
+    .replace(
+        "image: diiisco-node:${DIIISCO_IMAGE_TAG:-latest}",
+        &format!("image: {image_repo}:${{DIIISCO_IMAGE_TAG:-latest}}"),
+    )
+    .replace(
+        "container_name: diiisco-node",
+        &format!("container_name: diiisco-node-{id}"),
+    )
+    .replace("127.0.0.1:8181:8181", &format!("{host}:{port}:8181"))
+    .replace(
+        "name: diiisco_ollama_models",
+        &format!("name: diiisco_ollama_models_{id}"),
+    )
+    .replace(
+        "name: diiisco_node_data",
+        &format!("name: diiisco_node_data_{id}"),
+    )
+}
+
+pub fn effective_compose_yaml_for(inst: Option<&crate::instance::InstanceRuntime>) -> String {
+    effective_compose_yaml_from(include_str!("diiisco_deploy/docker-compose.yml"), inst)
+}
+
+fn effective_compose_yaml() -> String {
+    effective_compose_yaml_for(crate::instance::active_instance())
+}
+
 /// Is the `diiisco-node` container running? `None` = docker could not say.
 fn node_container_running() -> Option<bool> {
+    let args: Vec<String> = match crate::instance::active_instance() {
+        Some(inst) => vec![
+            "ps".to_string(),
+            "--filter".to_string(),
+            format!("name=^/?diiisco-node-{}$", inst.id),
+            "--filter".to_string(),
+            "status=running".to_string(),
+            "-q".to_string(),
+        ],
+        None => node_container_ps_args()
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+    };
     let out = crate::integrations::docker_manager::docker_command()
-        .args(node_container_ps_args())
+        .args(&args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .output_bounded(crate::supervisor::platform::PROBE_TIMEOUT)
@@ -236,7 +356,13 @@ pub struct DiiiscoIntegration {
 /// unreachable on a dev machine, where $HOME is always set) is something a
 /// test can DRIVE with a constructed `None`, rather than something only a
 /// machine with no resolvable home directory could ever exercise.
-fn resolve_local_deploy_dir(local_data_dir: Option<PathBuf>) -> Result<PathBuf> {
+pub fn resolve_local_deploy_dir_for(
+    local_data_dir: Option<PathBuf>,
+    is_multi_instance: bool,
+) -> Result<PathBuf> {
+    if is_multi_instance {
+        return Ok(super::download::partners_base_dir().join("diiisco"));
+    }
     // B13: this used to resolve `dirs::data_local_dir()` directly and never
     // consult the storage root, so a user who moved storage left this
     // deployment stranded at the old location. An existing legacy directory is
@@ -251,6 +377,10 @@ fn resolve_local_deploy_dir(local_data_dir: Option<PathBuf>) -> Result<PathBuf> 
         base.join("FryEdgeMiner").join("diiisco"),
         super::download::partners_base_dir().join("diiisco"),
     ))
+}
+
+fn resolve_local_deploy_dir(local_data_dir: Option<PathBuf>) -> Result<PathBuf> {
+    resolve_local_deploy_dir_for(local_data_dir, crate::instance::active_instance().is_some())
 }
 
 /// diiisco panic fix: a missing OS data directory used to `.expect()` here,
@@ -319,8 +449,11 @@ fn compose_file() -> Result<PathBuf> {
 /// never "absent".
 fn image_built() -> diiisco_rebuild::ImageState {
     use diiisco_rebuild::ImageState;
+    let latest_ref = diiisco_rebuild::latest_ref_for(
+        crate::instance::active_instance().map(|rt| rt.id.as_str()),
+    );
     match crate::integrations::docker_manager::docker_command()
-        .args(["images", "-q", "diiisco-node:latest"])
+        .args(["images", "-q", latest_ref.as_str()])
         .output_bounded(crate::supervisor::platform::PROBE_TIMEOUT)
     {
         Ok(o) if o.status.success() => {
@@ -385,7 +518,7 @@ impl Integration for DiiiscoIntegration {
         tokio::fs::create_dir_all(&node_dir).await?;
         tokio::fs::write(
             deploy_dir.join("docker-compose.yml"),
-            include_str!("diiisco_deploy/docker-compose.yml"),
+            effective_compose_yaml(),
         )
         .await?;
         tokio::fs::write(
@@ -590,7 +723,7 @@ impl Integration for DiiiscoIntegration {
         // whenever the file exists — so a machine that installed an older build
         // would keep its stale compose forever and never pick up fixes like
         // dropping the conflicting 11434 publish.
-        tokio::fs::write(&compose, include_str!("diiisco_deploy/docker-compose.yml")).await?;
+        tokio::fs::write(&compose, effective_compose_yaml()).await?;
         // Same for the Dockerfile: it is rewritten from the embedded copy here and
         // again before every build, so any build (a missing image, or the
         // enabled upgrade rebuild) uses the pinned source this binary carries.
@@ -657,10 +790,13 @@ impl Integration for DiiiscoIntegration {
             return Ok(());
         };
         if compose.exists() {
-            crate::integrations::docker_manager::docker_command()
-                .args(["compose", "-f", &compose.to_string_lossy(), "stop"])
-                .env_remove("DIIISCO_IMAGE_TAG")
-                .output_bounded(crate::supervisor::platform::PROBE_TIMEOUT)?;
+            let mut cmd = crate::integrations::docker_manager::docker_command();
+            cmd.args(["compose", "-f", &compose.to_string_lossy(), "stop"])
+                .env_remove("DIIISCO_IMAGE_TAG");
+            if let Some(proj) = compose_project_for_instance(crate::instance::active_instance()) {
+                cmd.env("COMPOSE_PROJECT_NAME", proj);
+            }
+            cmd.output_bounded(crate::supervisor::platform::PROBE_TIMEOUT)?;
             info!("Stopped Diiisco containers");
         }
         Ok(())
@@ -684,9 +820,10 @@ impl Integration for DiiiscoIntegration {
             warn!("No DIIISCO_BEARER_TOKEN set — health check may fail");
         }
         let client = reqwest::Client::new();
+        let health_url = effective_diiisco_health_url();
         let probe = match tokio::time::timeout(
             tokio::time::Duration::from_secs(5),
-            client.get(HEALTH_URL).bearer_auth(token).send(),
+            client.get(&health_url).bearer_auth(token).send(),
         )
         .await
         {
@@ -764,6 +901,9 @@ fn node_cmd(
         .env("ALGO_MNEMONIC", algo_mnemonic)
         .env("DIIISCO_API_KEY", bearer)
         .current_dir(deploy);
+    if let Some(proj) = compose_project_for_instance(crate::instance::active_instance()) {
+        c.env("COMPOSE_PROJECT_NAME", proj);
+    }
     match tag {
         Some(t) => {
             c.env("DIIISCO_IMAGE_TAG", t);
@@ -1006,8 +1146,9 @@ impl diiisco_rebuild::NodeOps for DockerNode {
             if self.stop_requested() {
                 return false;
             }
-            let with_key = http_status(client.get(PROBE_URL).bearer_auth(&self.bearer)).await;
-            let no_key = http_status(client.get(PROBE_URL)).await;
+            let probe_url = effective_diiisco_probe_url();
+            let with_key = http_status(client.get(&probe_url).bearer_auth(&self.bearer)).await;
+            let no_key = http_status(client.get(&probe_url)).await;
             if diiisco_rebuild::probe_verdict(with_key, no_key) {
                 return true;
             }
@@ -1023,8 +1164,10 @@ impl diiisco_rebuild::NodeOps for DockerNode {
     }
 
     fn tag_latest(&self, tag: &str) -> Result<()> {
-        let source = format!("diiisco-node:{tag}");
-        let out = self.docker(&["tag", source.as_str(), diiisco_rebuild::LATEST_REF])?;
+        let repo = diiisco_rebuild::NodeOps::image_repo(self);
+        let source = format!("{repo}:{tag}");
+        let latest = format!("{repo}:latest");
+        let out = self.docker(&["tag", source.as_str(), latest.as_str()])?;
         if !out.status.success() {
             let stderr = self.redact(&String::from_utf8_lossy(&out.stderr));
             anyhow::bail!("docker tag failed: {}", tail_lines(&stderr, 5));
@@ -1053,10 +1196,11 @@ impl diiisco_rebuild::NodeOps for DockerNode {
     }
 
     fn list_node_images(&self) -> Option<Vec<diiisco_rebuild::ImageRef>> {
+        let repo = diiisco_rebuild::NodeOps::image_repo(self);
         let out = self
             .docker(&[
                 "images",
-                "diiisco-node",
+                repo.as_str(),
                 "--no-trunc",
                 "--format",
                 "{{.ID}} {{.Tag}}",
@@ -1085,9 +1229,8 @@ impl diiisco_rebuild::NodeOps for DockerNode {
     }
 
     fn record_candidate(&self, tag: &str) -> Option<String> {
-        let id = self
-            .image_lookup(&format!("diiisco-node:{tag}"))
-            .into_id()?;
+        let repo = diiisco_rebuild::NodeOps::image_repo(self);
+        let id = self.image_lookup(&format!("{repo}:{tag}")).into_id()?;
         if let Err(e) = diiisco_rebuild::ledger_add(&self.deploy, &id) {
             warn!(error = %e, "Diiisco: could not record the candidate image id");
         }
@@ -1116,7 +1259,8 @@ impl diiisco_rebuild::NodeOps for DockerNode {
     }
 
     fn retag_alias(&self, tag: &str, id: &str) -> Result<()> {
-        let out = self.docker(&["tag", id, &format!("diiisco-node:{tag}")])?;
+        let repo = diiisco_rebuild::NodeOps::image_repo(self);
+        let out = self.docker(&["tag", id, &format!("{repo}:{tag}")])?;
         if !out.status.success() {
             let stderr = self.redact(&String::from_utf8_lossy(&out.stderr));
             anyhow::bail!("docker tag failed: {}", tail_lines(&stderr, 5));
@@ -1125,7 +1269,8 @@ impl diiisco_rebuild::NodeOps for DockerNode {
     }
 
     fn retag_latest(&self, id: &str) -> Result<()> {
-        let out = self.docker(&["tag", id, diiisco_rebuild::LATEST_REF])?;
+        let latest = format!("{}:latest", diiisco_rebuild::NodeOps::image_repo(self));
+        let out = self.docker(&["tag", id, latest.as_str()])?;
         if !out.status.success() {
             let stderr = self.redact(&String::from_utf8_lossy(&out.stderr));
             anyhow::bail!("docker tag failed: {}", tail_lines(&stderr, 5));

@@ -19,6 +19,21 @@ const OLOSTEP_DOWNLOAD_URL: &str = "https://olostepbrowser.s3.us-east-1.amazonaw
 /// probe timeout (`.unwrap_or(false)`) — exactly the combination that lets
 /// a slow/failed probe read as "not running" and spawn a duplicate on top
 /// of a browser that never fully released its tray icon.
+/// Build the `Command` for spawning OlostepBrowser, injecting isolated
+/// `HOME`/`XDG_*`/`APPDATA`/`LOCALAPPDATA`/`FEM_*` env vars in multi-instance mode.
+pub fn prepare_spawn_command(
+    binary: &std::path::Path,
+    inst: Option<&crate::instance::InstanceRuntime>,
+) -> std::process::Command {
+    let mut cmd = crate::supervisor::platform::command(binary);
+    if let Some(rt) = inst {
+        for (k, v) in crate::instance::sidecar_env_for(rt, "aem") {
+            cmd.env(k, v);
+        }
+    }
+    cmd
+}
+
 #[derive(Default)]
 pub struct AemIntegration {
     child: Mutex<Option<std::process::Child>>,
@@ -64,7 +79,7 @@ impl AemIntegration {
             Ok(Ok(())) => {}
         }
         info!(binary = ?binary, "Starting OlostepBrowser");
-        let child = crate::supervisor::platform::command(&binary)
+        let child = prepare_spawn_command(&binary, crate::instance::active_instance())
             .spawn()
             .map_err(|e| crate::supervisor::process::humanize_spawn_error("OlostepBrowser", &e))?;
         // B4 (D-03): every partner FEM spawns joins the kill-on-close job,
@@ -152,10 +167,26 @@ impl AemIntegration {
                 return running;
             }
         }
+        if crate::instance::active_instance().is_some() {
+            // Multi-instance mode tracks only this instance's own child handle
+            // so sibling FEM instances never adopt or kill each other's browser.
+            return false;
+        }
         Self::image_name_probe()
     }
 
     fn olostep_config_path() -> Option<PathBuf> {
+        if let Some(inst) = crate::instance::active_instance() {
+            return Some(
+                inst.paths
+                    .home_dir
+                    .join("aem")
+                    .join("AppData")
+                    .join("Roaming")
+                    .join("Olostep-Browser")
+                    .join("config.json"),
+            );
+        }
         dirs::config_dir().map(|d| d.join("Olostep-Browser").join("config.json"))
     }
 
@@ -449,6 +480,16 @@ impl Integration for AemIntegration {
     }
 
     async fn stop(&self) -> Result<()> {
+        if crate::instance::active_instance().is_some() {
+            if let Ok(mut guard) = self.child.lock() {
+                if let Some(mut child) = guard.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            info!("Stopped instance-scoped OlostepBrowser child");
+            return Ok(());
+        }
         // BUG 10 (Discord: ~380 ghost tray icons — a graceless `/F` kill
         // left the tray-icon shell notification undelivered, so Explorer
         // kept a stale icon around per kill). Graceful first: `/T` (whole

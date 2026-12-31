@@ -14,6 +14,21 @@ const STORJ_DASHBOARD_PORT: u16 = 14002;
 pub struct StorjIntegration;
 
 impl StorjIntegration {
+    fn effective_dashboard_port() -> u16 {
+        std::env::var("STORJ_DASHBOARD_PORT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .or_else(|| crate::instance::active_instance().map(|rt| rt.ports.storj_dashboard_port))
+            .unwrap_or(STORJ_DASHBOARD_PORT)
+    }
+
+    fn effective_dashboard_host() -> String {
+        crate::instance::active_instance()
+            .map(|rt| rt.local_http_host())
+            .unwrap_or_else(|| "127.0.0.1".to_string())
+    }
+
     fn partner_dir() -> PathBuf {
         partners_base_dir().join("storj")
     }
@@ -277,6 +292,10 @@ impl Integration for StorjIntegration {
     }
 
     async fn stop(&self) -> Result<()> {
+        if crate::instance::active_instance().is_some() {
+            info!("Skipping global storagenode process kill in multi-instance mode");
+            return Ok(());
+        }
         #[cfg(target_os = "windows")]
         {
             let _ = crate::supervisor::platform::command("taskkill")
@@ -309,9 +328,13 @@ impl Integration for StorjIntegration {
         // (probe extracted to StorjIntegration::dashboard_responds so the
         //  detection path can be exercised against a real HTTP responder)
 
-        // Check if dashboard is accessible on localhost:14002
-        match Self::dashboard_responds(&format!("http://127.0.0.1:{}", STORJ_DASHBOARD_PORT)).await
-        {
+        // Check if dashboard is accessible on instance bind host/port (127.0.0.1:14002 in single-instance)
+        let url = format!(
+            "http://{}:{}",
+            Self::effective_dashboard_host(),
+            Self::effective_dashboard_port()
+        );
+        match Self::dashboard_responds(&url).await {
             true => HealthStatus::Healthy,
             false => {
                 // TODO-COVERAGE-GAP: node-online state requires Storj account auth token (email signup).

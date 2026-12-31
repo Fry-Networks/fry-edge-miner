@@ -7,6 +7,7 @@ mod config;
 mod docker_watcher;
 mod elevation_gate;
 mod events;
+mod instance;
 mod integrations;
 mod logging;
 mod migration;
@@ -319,43 +320,96 @@ fn stop_partners_gracefully(state: &AppState) {
 }
 
 fn main() {
-    tauri::Builder::default()
-        // B2: FIRST, before every other plugin. The guard only collapses a
-        // duplicate launch if it wins the race, and a plugin registered after
-        // the store/updater/autostart plugins would let the second process
-        // build a second ConfigStore over the same fem_config.json before it
-        // discovered it was a duplicate. The callback runs only in the process
-        // that WOULD have become the duplicate — it hands focus to the
-        // instance already running and then exits; the first instance's path
-        // is unchanged.
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    let cli_overrides =
+        match instance::parse_cli_and_env_overrides(&cli_args, |k| std::env::var(k).ok()) {
+            Ok(overrides) => overrides,
+            Err(e) => {
+                eprintln!("fry-edge-miner: invalid instance configuration: {e}");
+                std::process::exit(2);
+            }
+        };
+    let is_multi_instance = cli_overrides.instance_id.is_some();
+
+    let mut builder = tauri::Builder::default();
+    // B2: FIRST, before every other plugin. In single-instance mode (no
+    // `--instance` / `FEM_INSTANCE_ID`), the cross-process guard collapses
+    // duplicate launches identically to prior releases. In multi-instance mode,
+    // each distinct `--instance <id>` holds its own advisory `InstanceLock`
+    // under `instances/<id>/run/` so multiple isolated instances can run side
+    // by side while duplicate launches of the SAME instance ID are still blocked.
+    if !is_multi_instance {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             use tauri::Manager;
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.unminimize();
                 let _ = w.show();
                 let _ = w.set_focus();
             }
-        }))
+        }));
+    }
+    let _instance_lock_slot: Arc<Mutex<Option<instance::InstanceLock>>> =
+        Arc::new(Mutex::new(None));
+    let setup_lock_slot = _instance_lock_slot.clone();
+    builder
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
-        .setup(|app| {
+        .setup(move |app| {
             use tauri::Manager;
 
             // Register the global app handle early so any module can emit UI
             // events (docker-progress, health) from this point on.
             events::set_app_handle(app.handle().clone());
 
-            // Config store
-            let config_dir = app
+            // Config store (isolated under instances/<id>/ in multi-instance mode;
+            // byte-identical historic paths + roaming mirror in single-instance mode).
+            let base_app_data_dir = app
                 .path()
                 .app_data_dir()
                 .expect("failed to resolve app data dir");
-            let roaming_path =
-                dirs::config_dir().map(|d| d.join("FryEdgeMiner").join("fem_config.json"));
+            let base_app_log_dir = app
+                .path()
+                .app_log_dir()
+                .expect("failed to resolve app log dir");
+
+            let (config_dir, roaming_path, log_dir, instance_data_override) =
+                if let Some(ref inst_id) = cli_overrides.instance_id {
+                    let base_root = instance::resolve_instance_base_root(
+                        &base_app_data_dir,
+                        inst_id,
+                        cli_overrides.config_dir.as_deref(),
+                        cli_overrides.data_dir.as_deref(),
+                    );
+                    let rt = instance::InstanceRuntime::initialize(
+                        &base_root,
+                        inst_id,
+                        cli_overrides.config_dir.clone(),
+                        cli_overrides.data_dir.clone(),
+                        cli_overrides.network.clone(),
+                        cli_overrides.hostname.as_deref(),
+                    )
+                    .expect("failed to initialize FEM multi-instance runtime");
+                    let lock = instance::InstanceLock::acquire(&rt.paths.run_dir, &rt.id)
+                        .expect("FEM instance is already running");
+                    if let Ok(mut guard) = setup_lock_slot.lock() {
+                        *guard = Some(lock);
+                    }
+                    let cfg_dir = rt.paths.config_dir.clone();
+                    let logs = rt.paths.log_dir.clone();
+                    let data = Some(rt.paths.data_dir.to_string_lossy().into_owned());
+                    instance::set_active_instance(Some(rt));
+                    (cfg_dir, None, logs, data)
+                } else {
+                    instance::set_active_instance(None);
+                    let roaming =
+                        dirs::config_dir().map(|d| d.join("FryEdgeMiner").join("fem_config.json"));
+                    (base_app_data_dir, roaming, base_app_log_dir, None)
+                };
+
             let config_store = ConfigStore::new(config_dir.clone(), roaming_path);
             let config_store = Arc::new(config_store);
 
@@ -366,16 +420,25 @@ fn main() {
             // Ordering is load-bearing — every `registry.register` below, the
             // SpaceAcres SSD/disk warm probe, and the startup orphan sweep all
             // call `partners_base_dir()` and must see the final value.
-            integrations::download::init_storage_root(cfg.storage_dir.as_deref());
-            let api_client = Arc::new(ApiClient::new(
-                cfg.api_base_url.clone(),
-                cfg.effective_api_token(),
-            ));
-
-            let log_dir = app
-                .path()
-                .app_log_dir()
-                .expect("failed to resolve app log dir");
+            let effective_storage_dir = instance_data_override
+                .as_deref()
+                .or(cfg.storage_dir.as_deref());
+            integrations::download::init_storage_root(effective_storage_dir);
+            let (bind_ip, bind_iface) = instance::active_instance()
+                .map(|rt| (rt.network.bind_ip, rt.network.bind_interface.as_deref()))
+                .unwrap_or((None, None));
+            let api_client = Arc::new(
+                ApiClient::new_with_network(
+                    cfg.api_base_url.clone(),
+                    cfg.effective_api_token(),
+                    bind_ip,
+                    bind_iface,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("Warning: source-bound HTTP client init failed: {e}");
+                    ApiClient::new(cfg.api_base_url.clone(), cfg.effective_api_token())
+                }),
+            );
 
             // Initialize logging with scrubbing (rotating 10×5MB files in release).
             //

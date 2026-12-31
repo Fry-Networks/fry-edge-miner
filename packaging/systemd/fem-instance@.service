@@ -1,0 +1,30 @@
+[Unit]
+Description=Fry Edge Miner Multi-Instance Daemon (%i)
+Documentation=https://frynetworks.com
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+StateDirectory=fry-edge-miner/instances/%i
+StateDirectoryMode=0700
+UMask=0077
+# Optional per-instance overrides (FEM_PARENT_IFACE, FEM_IP_CIDR, FEM_GATEWAY, FEM_MAC_ADDRESS, FEM_BIND_PORT, etc.)
+EnvironmentFile=-/etc/fry-edge-miner/instances/%i.env
+Environment=FEM_INSTANCE_ID=%i
+Environment=FEM_CONFIG_DIR=/var/lib/fry-edge-miner/instances/%i/config
+Environment=FEM_DATA_DIR=/var/lib/fry-edge-miner/instances/%i/data
+Environment=FEM_UI_DIR=/usr/share/fry-edge-miner/ui
+Environment=FRYNODE_BIN=/usr/local/bin/frynode
+Environment=RUST_LOG=info
+# Bring up isolated ip netns + macvlan interface (distinct MAC + distinct IP) before starting fem-daemon.
+ExecStartPre=+/usr/local/libexec/fry-edge-miner/fem-multi-linux.sh netns-up %i
+ExecStart=/usr/sbin/ip netns exec fem-%i /usr/local/bin/fem-daemon --instance %i --config-dir /var/lib/fry-edge-miner/instances/%i/config --data-dir /var/lib/fry-edge-miner/instances/%i/data
+ExecStopPost=-+/usr/local/libexec/fry-edge-miner/fem-multi-linux.sh netns-down %i
+Restart=on-failure
+RestartSec=10
+LimitNOFILE=65536
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

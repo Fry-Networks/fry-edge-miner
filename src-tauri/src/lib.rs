@@ -9,6 +9,7 @@ pub mod daemon;
 pub mod docker_watcher;
 pub mod elevation_gate;
 pub mod events;
+pub mod instance;
 pub mod integrations;
 pub mod logging;
 pub mod migration;
