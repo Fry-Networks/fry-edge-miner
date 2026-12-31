@@ -86,6 +86,7 @@ pub fn validate_instance_id(raw: &str) -> std::result::Result<String, String> {
 
 /// Parse `--instance <id>` or `--instance=<id>` from CLI args with `FEM_INSTANCE_ID` fallback.
 /// Returns `Ok(None)` when neither is provided (preserving single-instance mode).
+#[cfg_attr(feature = "desktop", allow(dead_code))]
 pub fn parse_instance_id_from_args_and_env(
     args: &[String],
     env_val: Option<&str>,
@@ -117,6 +118,7 @@ pub fn parse_instance_id_from_args_and_env(
 
 /// Parse optional network/identity CLI overrides (`--bind-ip`, `--bind-interface`,
 /// `--mac`, `--external-ip`, `--hostname`) with env var fallbacks.
+#[cfg_attr(feature = "desktop", allow(dead_code))]
 pub fn parse_network_from_env() -> Result<InstanceNetwork> {
     let bind_ip = match std::env::var("FEM_BIND_IP")
         .ok()
@@ -163,6 +165,164 @@ pub fn parse_network_from_env() -> Result<InstanceNetwork> {
         mac_address,
         docker_network,
     })
+}
+
+/// Parsed multi-instance CLI + environment overrides shared by desktop (`main.rs`)
+/// and pure unit tests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliInstanceOverrides {
+    pub instance_id: Option<String>,
+    pub network: InstanceNetwork,
+    pub hostname: Option<String>,
+    pub config_dir: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
+}
+
+/// Parse multi-instance CLI flags (`--instance`, `--bind-ip`, `--bind-interface`,
+/// `--mac`, `--external-ip`, `--hostname`, `--config-dir`, `--data-dir`, in both
+/// `--flag value` and `--flag=value` forms) overlaid on top of environment
+/// defaults (`FEM_INSTANCE_ID`, `FEM_BIND_IP`, `FEM_BIND_INTERFACE`,
+/// `FEM_MAC_ADDRESS`, `FEM_EXTERNAL_IP`, `FEM_DOCKER_NETWORK`, `FEM_HOSTNAME`,
+/// `FEM_CONFIG_DIR`, `FEM_DATA_DIR`).
+///
+/// Unknown flags are ignored so desktop/Tauri launcher arguments pass through.
+pub fn parse_cli_and_env_overrides<F>(
+    args: &[String],
+    mut get_env: F,
+) -> std::result::Result<CliInstanceOverrides, String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let non_empty = |v: Option<String>| -> Option<String> {
+        v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    };
+
+    let mut out = CliInstanceOverrides::default();
+
+    if let Some(raw) = non_empty(get_env("FEM_INSTANCE_ID")) {
+        out.instance_id = Some(validate_instance_id(&raw)?);
+    }
+    if let Some(raw) = non_empty(get_env("FEM_BIND_IP")) {
+        out.network.bind_ip = Some(
+            raw.parse::<IpAddr>()
+                .map_err(|e| format!("invalid FEM_BIND_IP '{raw}': {e}"))?,
+        );
+    }
+    out.network.bind_interface = non_empty(get_env("FEM_BIND_INTERFACE"));
+    out.network.external_ip = non_empty(get_env("FEM_EXTERNAL_IP"));
+    if let Some(raw) = non_empty(get_env("FEM_MAC_ADDRESS")) {
+        out.network.mac_address = Some(
+            validate_unicast_mac(&raw).map_err(|e| format!("invalid FEM_MAC_ADDRESS: {e}"))?,
+        );
+    }
+    out.network.docker_network = non_empty(get_env("FEM_DOCKER_NETWORK"));
+    out.hostname = non_empty(get_env("FEM_HOSTNAME"));
+    out.config_dir = non_empty(get_env("FEM_CONFIG_DIR")).map(PathBuf::from);
+    out.data_dir = non_empty(get_env("FEM_DATA_DIR")).map(PathBuf::from);
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let next_val = |flag: &str, idx: &mut usize| -> std::result::Result<String, String> {
+            let val = args
+                .get(*idx + 1)
+                .ok_or_else(|| format!("{flag} requires an argument"))?;
+            *idx += 1;
+            Ok(val.clone())
+        };
+
+        if arg == "--instance" {
+            let raw = next_val("--instance", &mut i)?;
+            out.instance_id = Some(validate_instance_id(&raw)?);
+        } else if let Some(rest) = arg.strip_prefix("--instance=") {
+            out.instance_id = Some(validate_instance_id(rest)?);
+        } else if arg == "--bind-ip" {
+            let raw = next_val("--bind-ip", &mut i)?;
+            out.network.bind_ip = Some(
+                raw.trim()
+                    .parse::<IpAddr>()
+                    .map_err(|e| format!("invalid --bind-ip '{raw}': {e}"))?,
+            );
+        } else if let Some(rest) = arg.strip_prefix("--bind-ip=") {
+            out.network.bind_ip = Some(
+                rest.trim()
+                    .parse::<IpAddr>()
+                    .map_err(|e| format!("invalid --bind-ip '{rest}': {e}"))?,
+            );
+        } else if arg == "--bind-interface" {
+            out.network.bind_interface = non_empty(Some(next_val("--bind-interface", &mut i)?));
+        } else if let Some(rest) = arg.strip_prefix("--bind-interface=") {
+            out.network.bind_interface = non_empty(Some(rest.to_string()));
+        } else if arg == "--mac" {
+            let raw = next_val("--mac", &mut i)?;
+            out.network.mac_address =
+                Some(validate_unicast_mac(&raw).map_err(|e| format!("invalid --mac: {e}"))?);
+        } else if let Some(rest) = arg.strip_prefix("--mac=") {
+            out.network.mac_address =
+                Some(validate_unicast_mac(rest).map_err(|e| format!("invalid --mac: {e}"))?);
+        } else if arg == "--external-ip" {
+            out.network.external_ip = non_empty(Some(next_val("--external-ip", &mut i)?));
+        } else if let Some(rest) = arg.strip_prefix("--external-ip=") {
+            out.network.external_ip = non_empty(Some(rest.to_string()));
+        } else if arg == "--hostname" {
+            out.hostname = non_empty(Some(next_val("--hostname", &mut i)?));
+        } else if let Some(rest) = arg.strip_prefix("--hostname=") {
+            out.hostname = non_empty(Some(rest.to_string()));
+        } else if arg == "--config-dir" {
+            out.config_dir = non_empty(Some(next_val("--config-dir", &mut i)?)).map(PathBuf::from);
+        } else if let Some(rest) = arg.strip_prefix("--config-dir=") {
+            out.config_dir = non_empty(Some(rest.to_string())).map(PathBuf::from);
+        } else if arg == "--data-dir" {
+            out.data_dir = non_empty(Some(next_val("--data-dir", &mut i)?)).map(PathBuf::from);
+        } else if let Some(rest) = arg.strip_prefix("--data-dir=") {
+            out.data_dir = non_empty(Some(rest.to_string())).map(PathBuf::from);
+        }
+
+        i += 1;
+    }
+
+    Ok(out)
+}
+
+/// Resolve the base root for `InstanceRuntime::initialize` when callers pass
+/// explicit `FEM_CONFIG_DIR` / `FEM_DATA_DIR` (or `--config-dir` / `--data-dir`),
+/// preventing `instances/<id>/instances/<id>` double-nesting (matches `daemon.rs`).
+pub fn resolve_instance_base_root(
+    default_base: &Path,
+    instance_id: &str,
+    config_dir_override: Option<&Path>,
+    data_dir_override: Option<&Path>,
+) -> PathBuf {
+    for candidate in [config_dir_override, data_dir_override]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(parent) = candidate.parent() {
+            if parent.file_name().and_then(|n| n.to_str()) == Some(instance_id)
+                && parent
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some("instances")
+            {
+                if let Some(root) = parent.parent().and_then(|p| p.parent()) {
+                    return root.to_path_buf();
+                }
+            }
+        }
+        if candidate.file_name().and_then(|n| n.to_str()) == Some(instance_id)
+            && candidate
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                == Some("instances")
+        {
+            if let Some(root) = candidate.parent().and_then(|p| p.parent()) {
+                return root.to_path_buf();
+            }
+        }
+    }
+    default_base.to_path_buf()
 }
 
 /// OS keychain / secret-store service namespace.

@@ -18,10 +18,9 @@ Environment=FEM_UI_DIR=/usr/share/fry-edge-miner/ui
 Environment=FRYNODE_BIN=/usr/local/bin/frynode
 Environment=RUST_LOG=info
 # Bring up isolated ip netns + macvlan interface (distinct MAC + distinct IP) before starting fem-daemon.
-PermissionsStartOnly=true
-ExecStartPre=/usr/local/libexec/fry-edge-miner/fem-multi-linux.sh netns-up %i
+ExecStartPre=+/usr/local/libexec/fry-edge-miner/fem-multi-linux.sh netns-up %i
 ExecStart=/usr/sbin/ip netns exec fem-%i /usr/local/bin/fem-daemon --instance %i --config-dir /var/lib/fry-edge-miner/instances/%i/config --data-dir /var/lib/fry-edge-miner/instances/%i/data
-ExecStopPost=-/usr/local/libexec/fry-edge-miner/fem-multi-linux.sh netns-down %i
+ExecStopPost=-+/usr/local/libexec/fry-edge-miner/fem-multi-linux.sh netns-down %i
 Restart=on-failure
 RestartSec=10
 LimitNOFILE=65536

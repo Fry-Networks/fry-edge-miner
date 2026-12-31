@@ -21,6 +21,18 @@ const FRYNODE_API_PORT_FALLBACK_MAX: u16 = 8120;
 static ACTIVE_API_PORT: AtomicU16 = AtomicU16::new(FRYNODE_API_PORT);
 const FRYNODE_VERSION: &str = "0.1.0";
 
+/// Upper bound of the fallback port range for `preferred_port`.
+/// Single-instance default (`8088`) preserves `FRYNODE_API_PORT_FALLBACK_MAX` (`8120`);
+/// multi-instance or overridden ports probe `preferred + 1..=preferred + 32`
+/// instead of an inverted empty range against `8120`.
+pub fn api_port_fallback_max(preferred_port: u16) -> u16 {
+    if preferred_port == FRYNODE_API_PORT {
+        FRYNODE_API_PORT_FALLBACK_MAX
+    } else {
+        preferred_port.saturating_add(32)
+    }
+}
+
 /// R7: Production off-chain no-ALGO mining mode.
 ///
 /// Defaults to `false` for unit/scenario tests that construct `FryVpnIntegration`
@@ -1512,11 +1524,10 @@ impl FryVpnIntegration {
         } else {
             tokio::task::spawn_blocking(move || {
                 let fallback_start = preferred_port.saturating_add(1);
-                select_api_port(
-                    preferred_port,
-                    fallback_start..=FRYNODE_API_PORT_FALLBACK_MAX,
-                    |p| super::port_conflict::probe(p) == super::port_conflict::PortState::Free,
-                )
+                let fallback_max = api_port_fallback_max(preferred_port);
+                select_api_port(preferred_port, fallback_start..=fallback_max, |p| {
+                    super::port_conflict::probe(p) == super::port_conflict::PortState::Free
+                })
             })
             .await
             .ok()
@@ -2019,9 +2030,10 @@ impl Integration for FryVpnIntegration {
                 }
                 ref state => {
                     let preferred = preferred_api_port();
+                    let fallback_max = api_port_fallback_max(preferred);
                     let fallback_free = select_api_port(
                         preferred,
-                        preferred.saturating_add(1)..=FRYNODE_API_PORT_FALLBACK_MAX,
+                        preferred.saturating_add(1)..=fallback_max,
                         |p| super::port_conflict::probe(p) == super::port_conflict::PortState::Free,
                     );
                     if fallback_free.is_none() {

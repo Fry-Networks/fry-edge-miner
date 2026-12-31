@@ -321,16 +321,15 @@ fn stop_partners_gracefully(state: &AppState) {
 
 fn main() {
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
-    let env_instance = std::env::var("FEM_INSTANCE_ID").ok();
-    let instance_id =
-        match instance::parse_instance_id_from_args_and_env(&cli_args, env_instance.as_deref()) {
-            Ok(id) => id,
+    let cli_overrides =
+        match instance::parse_cli_and_env_overrides(&cli_args, |k| std::env::var(k).ok()) {
+            Ok(overrides) => overrides,
             Err(e) => {
                 eprintln!("fry-edge-miner: invalid instance configuration: {e}");
                 std::process::exit(2);
             }
         };
-    let is_multi_instance = instance_id.is_some();
+    let is_multi_instance = cli_overrides.instance_id.is_some();
 
     let mut builder = tauri::Builder::default();
     // B2: FIRST, before every other plugin. In single-instance mode (no
@@ -378,19 +377,20 @@ fn main() {
                 .expect("failed to resolve app log dir");
 
             let (config_dir, roaming_path, log_dir, instance_data_override) =
-                if let Some(ref inst_id) = instance_id {
-                    let net = instance::parse_network_from_env().unwrap_or_default();
-                    let explicit_host = std::env::var("FEM_HOSTNAME")
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    let rt = instance::InstanceRuntime::initialize(
+                if let Some(ref inst_id) = cli_overrides.instance_id {
+                    let base_root = instance::resolve_instance_base_root(
                         &base_app_data_dir,
                         inst_id,
-                        None,
-                        None,
-                        net,
-                        explicit_host.as_deref(),
+                        cli_overrides.config_dir.as_deref(),
+                        cli_overrides.data_dir.as_deref(),
+                    );
+                    let rt = instance::InstanceRuntime::initialize(
+                        &base_root,
+                        inst_id,
+                        cli_overrides.config_dir.clone(),
+                        cli_overrides.data_dir.clone(),
+                        cli_overrides.network.clone(),
+                        cli_overrides.hostname.as_deref(),
                     )
                     .expect("failed to initialize FEM multi-instance runtime");
                     let lock = instance::InstanceLock::acquire(&rt.paths.run_dir, &rt.id)
@@ -424,10 +424,21 @@ fn main() {
                 .as_deref()
                 .or(cfg.storage_dir.as_deref());
             integrations::download::init_storage_root(effective_storage_dir);
-            let api_client = Arc::new(ApiClient::new(
-                cfg.api_base_url.clone(),
-                cfg.effective_api_token(),
-            ));
+            let (bind_ip, bind_iface) = instance::active_instance()
+                .map(|rt| (rt.network.bind_ip, rt.network.bind_interface.as_deref()))
+                .unwrap_or((None, None));
+            let api_client = Arc::new(
+                ApiClient::new_with_network(
+                    cfg.api_base_url.clone(),
+                    cfg.effective_api_token(),
+                    bind_ip,
+                    bind_iface,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("Warning: source-bound HTTP client init failed: {e}");
+                    ApiClient::new(cfg.api_base_url.clone(), cfg.effective_api_token())
+                }),
+            );
 
             // Initialize logging with scrubbing (rotating 10×5MB files in release).
             //

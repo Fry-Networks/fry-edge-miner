@@ -237,7 +237,66 @@ pub(crate) const SETUP_REQUIRED_REASON: &str =
 /// 0.2.21 resolves in src/backend/config.rs:96-114 (`dirs::config_local_dir()`
 /// joined with its package name and "config.json"), i.e.
 /// `%LOCALAPPDATA%\space-acres\config.json` on Windows.
+/// In multi-instance mode, isolated under `<instance>/home/space_acres/...`
+/// matching the `LOCALAPPDATA`/`XDG_CONFIG_HOME` injected by `sidecar_env_for`.
+pub fn space_acres_config_path_for(
+    instance: Option<&crate::instance::InstanceRuntime>,
+) -> Option<PathBuf> {
+    if let Some(inst) = instance {
+        #[cfg(target_os = "windows")]
+        let base = inst
+            .paths
+            .home_dir
+            .join("space_acres")
+            .join("AppData")
+            .join("Local");
+        #[cfg(target_os = "macos")]
+        let base = inst
+            .paths
+            .home_dir
+            .join("space_acres")
+            .join("Library")
+            .join("Application Support");
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let base = inst.paths.home_dir.join("space_acres").join(".config");
+        return Some(base.join("space-acres").join("config.json"));
+    }
+    dirs::config_local_dir().map(|dir| dir.join("space-acres").join("config.json"))
+}
+
+/// Inject isolated `HOME`/`XDG_*`/`APPDATA`/`LOCALAPPDATA`/`FEM_*` env vars
+/// into a SpaceAcres `Command` when running in multi-instance mode.
+pub fn apply_sidecar_env(
+    cmd: &mut std::process::Command,
+    instance: Option<&crate::instance::InstanceRuntime>,
+) {
+    if let Some(rt) = instance {
+        for (k, v) in crate::instance::sidecar_env_for(rt, "space_acres") {
+            cmd.env(k, v);
+        }
+    }
+}
+
+/// Build the `Command` for spawning SpaceAcres, injecting isolated
+/// `HOME`/`XDG_*`/`APPDATA`/`LOCALAPPDATA`/`FEM_*` env vars in multi-instance mode.
+#[cfg_attr(feature = "desktop", allow(dead_code))]
+pub fn prepare_spawn_command(
+    binary: &std::path::Path,
+    instance: Option<&crate::instance::InstanceRuntime>,
+) -> std::process::Command {
+    let mut cmd = crate::supervisor::platform::command(binary);
+    cmd.args(launch_args());
+    if let Some(bin_dir) = binary.parent() {
+        cmd.current_dir(bin_dir);
+    }
+    apply_sidecar_env(&mut cmd, instance);
+    cmd
+}
+
 fn space_acres_config_path() -> Option<PathBuf> {
+    if let Some(inst) = crate::instance::active_instance() {
+        return space_acres_config_path_for(Some(inst));
+    }
     dirs::config_local_dir().map(|dir| dir.join("space-acres").join("config.json"))
 }
 
@@ -1217,6 +1276,7 @@ impl Integration for SpaceAcresIntegration {
         if let Some(bin_dir) = binary.parent() {
             cmd.current_dir(bin_dir);
         }
+        apply_sidecar_env(&mut cmd, crate::instance::active_instance());
         let child = cmd
             .spawn()
             .map_err(|e| crate::supervisor::process::humanize_spawn_error("SpaceAcres", &e))?;
@@ -1263,6 +1323,11 @@ impl Integration for SpaceAcresIntegration {
             // c5 D13 / D4: the farmer could not be found by listing, or the
             // tracked supervisor had already exited — sweep SpaceAcres'
             // images below so no farmer is left running.
+        }
+
+        if crate::instance::active_instance().is_some() {
+            info!("Stopped SpaceAcres (instance-scoped — skipped global image-name sweep)");
+            return Ok(());
         }
 
         // Kill any running space-acres process (adoption fallback)

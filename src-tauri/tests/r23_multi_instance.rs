@@ -679,3 +679,469 @@ fn r1_h4_tauri_conf_sets_strict_csp_without_unsafe_eval() {
         );
     }
 }
+
+#[test]
+fn r23_rework_high1_diiisco_multi_instance_isolation() {
+    use fem_core::integrations::diiisco::{
+        compose_project_for_instance, effective_compose_yaml_for, image_ref_for, image_repo_for,
+        latest_ref_for, resolve_local_deploy_dir_for,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let r1 = InstanceRuntime::initialize(
+        tmp.path(),
+        "inst-1",
+        None,
+        None,
+        InstanceNetwork {
+            bind_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 203, 77, 11))),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let r2 = InstanceRuntime::initialize(
+        tmp.path(),
+        "inst-2",
+        None,
+        None,
+        InstanceNetwork {
+            bind_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 203, 77, 12))),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    // (a) Multi-instance compose adds `diiisco-ollama` network alias on ollama
+    //     and scopes image repo to `diiisco-node-<id>`.
+    let yaml1 = effective_compose_yaml_for(Some(&r1));
+    assert!(
+        yaml1.contains("container_name: diiisco-ollama-inst-1"),
+        "ollama container name must be instance-scoped"
+    );
+    assert!(
+        yaml1.contains("aliases:\n          - diiisco-ollama"),
+        "ollama service must publish the `diiisco-ollama` network alias so diiisco-node-inst-1 resolves http://diiisco-ollama:\n{yaml1}"
+    );
+    assert!(
+        yaml1.contains("image: diiisco-node-inst-1:${DIIISCO_IMAGE_TAG:-latest}"),
+        "diiisco image must be instance-scoped in compose:\n{yaml1}"
+    );
+    assert!(
+        !yaml1.contains("image: diiisco-node:${DIIISCO_IMAGE_TAG:-latest}"),
+        "unscoped diiisco-node image must not remain in multi-instance compose"
+    );
+    assert!(yaml1.contains("container_name: diiisco-node-inst-1"));
+    assert!(yaml1.contains("name: diiisco_ollama_models_inst-1"));
+    assert!(yaml1.contains("name: diiisco_node_data_inst-1"));
+
+    // Single-instance compose stays byte-identical to embedded template.
+    let single_yaml = effective_compose_yaml_for(None);
+    assert!(single_yaml.contains("image: diiisco-node:${DIIISCO_IMAGE_TAG:-latest}"));
+    assert!(single_yaml.contains("container_name: diiisco-ollama\n"));
+    assert!(!single_yaml.contains("aliases:"));
+
+    // (b) Image repository/tag scoping across instances.
+    assert_eq!(image_repo_for(None), "diiisco-node");
+    assert_eq!(image_repo_for(Some("inst-1")), "diiisco-node-inst-1");
+    assert_eq!(image_repo_for(Some("inst-2")), "diiisco-node-inst-2");
+    assert_eq!(latest_ref_for(None), "diiisco-node:latest");
+    assert_eq!(latest_ref_for(Some("inst-1")), "diiisco-node-inst-1:latest");
+    assert_eq!(
+        image_ref_for(Some("inst-1"), "fem-0123456789ab"),
+        "diiisco-node-inst-1:fem-0123456789ab"
+    );
+    assert_ne!(latest_ref_for(Some(&r1.id)), latest_ref_for(Some(&r2.id)));
+
+    // (c) Compose project name helper and stop() wiring.
+    assert_eq!(
+        compose_project_for_instance(Some(&r1)),
+        Some("fem-diiisco-inst-1".to_string())
+    );
+    assert_eq!(compose_project_for_instance(None), None);
+    let diiisco_src = include_str!("../src/integrations/diiisco.rs");
+    let stop_body = diiisco_src
+        .split("async fn stop(&self)")
+        .nth(1)
+        .expect("diiisco stop() must exist")
+        .split("async fn health_check")
+        .next()
+        .unwrap();
+    assert!(
+        stop_body.contains("COMPOSE_PROJECT_NAME"),
+        "DiiiscoIntegration::stop() must set COMPOSE_PROJECT_NAME in multi-instance mode:\n{stop_body}"
+    );
+
+    // (d) Deploy dir bypasses legacy grandfathering in multi-instance mode.
+    let legacy_root = tmp.path().join("legacy_local");
+    let legacy_diiisco = legacy_root.join("FryEdgeMiner").join("diiisco");
+    std::fs::create_dir_all(&legacy_diiisco).unwrap();
+    let multi_dir = resolve_local_deploy_dir_for(Some(legacy_root.clone()), true).unwrap();
+    assert_ne!(
+        multi_dir, legacy_diiisco,
+        "multi-instance mode must NOT grandfather a shared legacy deploy dir"
+    );
+    assert_eq!(
+        multi_dir,
+        fem_core::integrations::download::partners_base_dir().join("diiisco")
+    );
+    let single_dir = resolve_local_deploy_dir_for(Some(legacy_root), false).unwrap();
+    assert_eq!(
+        single_dir, legacy_diiisco,
+        "single-instance mode must preserve legacy deploy dir grandfathering"
+    );
+
+    // (e) diiisco_rebuild.rs uses ops.image_repo() (zero hardcoded "diiisco-node:{tag}" lookups).
+    let rebuild_src = include_str!("../src/integrations/diiisco_rebuild.rs");
+    let rebuild_code: String = rebuild_src
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !rebuild_code.contains("\"diiisco-node:{tag}\""),
+        "diiisco_rebuild.rs must scope candidate lookups via ops.image_repo()"
+    );
+    assert!(
+        rebuild_code.contains("ops.image_repo()"),
+        "diiisco_rebuild.rs must query ops.image_repo() for multi-instance image scoping"
+    );
+}
+
+#[test]
+fn r23_rework_high2_aem_and_space_acres_sidecar_isolation() {
+    use fem_core::integrations::aem;
+    use fem_core::integrations::space_acres;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let r1 = InstanceRuntime::initialize(
+        tmp.path(),
+        "inst-1",
+        None,
+        None,
+        InstanceNetwork {
+            bind_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 203, 77, 21))),
+            mac_address: Some("02:46:45:4d:20:01".to_string()),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let r2 = InstanceRuntime::initialize(
+        tmp.path(),
+        "inst-2",
+        None,
+        None,
+        InstanceNetwork {
+            bind_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 203, 77, 22))),
+            mac_address: Some("02:46:45:4d:20:02".to_string()),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    // (a) AEM spawn command injects isolated sidecar_env_for(rt, "aem").
+    let aem_cmd = aem::prepare_spawn_command(Path::new("/usr/bin/true"), Some(&r1));
+    let aem_envs: std::collections::HashMap<String, String> = aem_cmd
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+        .collect();
+    assert_eq!(
+        aem_envs.get("FEM_INSTANCE_ID").map(String::as_str),
+        Some("inst-1")
+    );
+    assert!(
+        aem_envs
+            .get("APPDATA")
+            .is_some_and(|v| v.contains("inst-1") && v.contains("aem")),
+        "aem spawn must isolate APPDATA under instance home: {aem_envs:?}"
+    );
+    assert!(
+        aem_envs
+            .get("LOCALAPPDATA")
+            .is_some_and(|v| v.contains("inst-1") && v.contains("aem")),
+        "aem spawn must isolate LOCALAPPDATA under instance home: {aem_envs:?}"
+    );
+    assert!(
+        aem_envs
+            .get("HOME")
+            .is_some_and(|v| v.contains("inst-1") && v.contains("aem")),
+        "aem spawn must isolate HOME under instance home: {aem_envs:?}"
+    );
+    let aem_single = aem::prepare_spawn_command(Path::new("/usr/bin/true"), None);
+    assert_eq!(
+        aem_single.get_envs().count(),
+        0,
+        "single-instance aem spawn must not inject instance env overrides"
+    );
+
+    // (b) SpaceAcres spawn command injects isolated sidecar_env_for(rt, "space_acres").
+    let sa_cmd = space_acres::prepare_spawn_command(Path::new("/usr/bin/true"), Some(&r1));
+    let sa_envs: std::collections::HashMap<String, String> = sa_cmd
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+        .collect();
+    assert_eq!(
+        sa_envs.get("FEM_INSTANCE_ID").map(String::as_str),
+        Some("inst-1")
+    );
+    assert!(
+        sa_envs
+            .get("LOCALAPPDATA")
+            .is_some_and(|v| v.contains("inst-1") && v.contains("space_acres")),
+        "space_acres spawn must isolate LOCALAPPDATA: {sa_envs:?}"
+    );
+    assert!(
+        sa_envs
+            .get("XDG_CONFIG_HOME")
+            .is_some_and(|v| v.contains("inst-1") && v.contains("space_acres")),
+        "space_acres spawn must isolate XDG_CONFIG_HOME: {sa_envs:?}"
+    );
+
+    // (c) SpaceAcres config path is isolated per instance and preserved in single-instance.
+    let sa_cfg1 = space_acres::space_acres_config_path_for(Some(&r1)).unwrap();
+    let sa_cfg2 = space_acres::space_acres_config_path_for(Some(&r2)).unwrap();
+    assert_ne!(sa_cfg1, sa_cfg2);
+    assert!(
+        sa_cfg1.starts_with(r1.paths.home_dir.join("space_acres")),
+        "space_acres config path must live under instance home: {sa_cfg1:?}"
+    );
+    assert!(sa_cfg1.ends_with(Path::new("space-acres").join("config.json")));
+    assert!(sa_cfg2.starts_with(r2.paths.home_dir.join("space_acres")));
+
+    // (d) SpaceAcres stop() guards global taskkill/killall in multi-instance mode.
+    let sa_src = include_str!("../src/integrations/space_acres.rs");
+    let stop_body = sa_src
+        .split("async fn stop(&self) -> Result<()> {")
+        .nth(1)
+        .expect("space_acres stop() must exist")
+        .split("async fn stop_for_restart")
+        .next()
+        .unwrap();
+    let guard_pos = stop_body
+        .find("crate::instance::active_instance().is_some()")
+        .expect("space_acres stop() must guard global kill sweep behind active_instance().is_some()");
+    let sweep_pos = stop_body
+        .find("taskkill")
+        .expect("single-instance adoption fallback must remain after the guard");
+    assert!(
+        guard_pos < sweep_pos,
+        "multi-instance stop() guard must run BEFORE global taskkill/killall sweep"
+    );
+}
+
+#[test]
+fn r23_rework_high3_and_low1_windows_overrides_cli_flags_and_orphan_sweep() {
+    use fem_core::instance::{parse_cli_and_env_overrides, resolve_instance_base_root};
+    use fem_core::updater_auto::{fem_roots_for, process_is_under};
+    use std::path::PathBuf;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state_root = tmp.path().join("StateRoot");
+    let win_cfg = state_root.join("instances/inst-1/config");
+    let win_data = state_root.join("instances/inst-1/data");
+
+    // (a) Honor FEM_CONFIG_DIR & FEM_DATA_DIR without double-nesting instances/<id>.
+    let env_map: std::collections::HashMap<&str, String> = [
+        ("FEM_INSTANCE_ID", "inst-1".to_string()),
+        ("FEM_CONFIG_DIR", win_cfg.to_string_lossy().into_owned()),
+        ("FEM_DATA_DIR", win_data.to_string_lossy().into_owned()),
+        ("FEM_BIND_IP", "192.168.50.201".to_string()),
+        ("FEM_MAC_ADDRESS", "02:46:45:4d:30:01".to_string()),
+        ("FEM_HOSTNAME", "win-env-host".to_string()),
+    ]
+    .into_iter()
+    .collect();
+
+    let parsed = parse_cli_and_env_overrides(&[], |k| env_map.get(k).cloned()).unwrap();
+    assert_eq!(parsed.instance_id.as_deref(), Some("inst-1"));
+    assert_eq!(parsed.config_dir.as_deref(), Some(win_cfg.as_path()));
+    assert_eq!(parsed.data_dir.as_deref(), Some(win_data.as_path()));
+    assert_eq!(parsed.hostname.as_deref(), Some("win-env-host"));
+
+    let fake_appdata = tmp.path().join("AppData/Roaming/com.frynetworks.fem");
+    let resolved_base = resolve_instance_base_root(
+        &fake_appdata,
+        "inst-1",
+        parsed.config_dir.as_deref(),
+        parsed.data_dir.as_deref(),
+    );
+    assert_eq!(resolved_base, state_root);
+
+    let rt = InstanceRuntime::initialize(
+        &resolved_base,
+        "inst-1",
+        parsed.config_dir.clone(),
+        parsed.data_dir.clone(),
+        parsed.network.clone(),
+        parsed.hostname.as_deref(),
+    )
+    .unwrap();
+    assert_eq!(rt.paths.config_dir, win_cfg);
+    assert_eq!(rt.paths.data_dir, win_data);
+    assert_eq!(rt.paths.run_dir, state_root.join("instances/inst-1/run"));
+    assert!(
+        !rt.paths
+            .run_dir
+            .to_string_lossy()
+            .contains("instances/inst-1/instances/inst-1"),
+        "must never double-nest instances/<id>: {:?}",
+        rt.paths.run_dir
+    );
+
+    // (b) LOW-1: CLI flags override env vars (--bind-ip, --bind-interface, --mac, --external-ip, --hostname)
+    //     and tolerate unknown desktop flags.
+    let cli: Vec<String> = vec![
+        "--minimized".into(),
+        "--instance".into(),
+        "inst-2".into(),
+        "--bind-ip".into(),
+        "192.168.50.202".into(),
+        "--bind-interface=vEthernet (FEM-inst-2)".into(),
+        "--mac".into(),
+        "02-46-45-4d-30-02".into(),
+        "--external-ip".into(),
+        "198.51.100.202".into(),
+        "--hostname=cli-override-2".into(),
+    ];
+    let parsed_cli = parse_cli_and_env_overrides(&cli, |k| env_map.get(k).cloned()).unwrap();
+    assert_eq!(parsed_cli.instance_id.as_deref(), Some("inst-2"));
+    assert_eq!(
+        parsed_cli.network.bind_ip,
+        Some(IpAddr::V4(Ipv4Addr::new(192, 168, 50, 202)))
+    );
+    assert_eq!(
+        parsed_cli.network.bind_interface.as_deref(),
+        Some("vEthernet (FEM-inst-2)")
+    );
+    assert_eq!(
+        parsed_cli.network.mac_address.as_deref(),
+        Some("02:46:45:4d:30:02")
+    );
+    assert_eq!(
+        parsed_cli.network.external_ip.as_deref(),
+        Some("198.51.100.202")
+    );
+    assert_eq!(parsed_cli.hostname.as_deref(), Some("cli-override-2"));
+
+    // Verify main.rs wires parse_cli_and_env_overrides + resolve_instance_base_root.
+    let main_src = include_str!("../src/main.rs");
+    assert!(main_src.contains("parse_cli_and_env_overrides("));
+    assert!(main_src.contains("resolve_instance_base_root("));
+
+    // (c) Orphan sweep fem_roots_for excludes shared install dir in multi-instance mode.
+    let install_dir = PathBuf::from(r"C:\Program Files\Fry Edge Miner");
+    let inst1_partners = PathBuf::from(
+        r"C:\ProgramData\FryEdgeMiner\instances\inst-1\data\FryEdgeMiner\partners",
+    );
+    let multi_roots = fem_roots_for(Some(install_dir.clone()), inst1_partners.clone(), true);
+    assert_eq!(multi_roots, vec![inst1_partners.clone()]);
+    assert!(
+        !process_is_under(
+            r"C:\Program Files\Fry Edge Miner\resources\frynode.exe",
+            &multi_roots
+        ),
+        "multi-instance orphan sweep must NEVER select shared install-dir frynode.exe"
+    );
+    assert!(
+        !process_is_under(
+            r"C:\ProgramData\FryEdgeMiner\instances\inst-2\data\FryEdgeMiner\partners\titan\titan-edge.exe",
+            &multi_roots
+        ),
+        "multi-instance orphan sweep must NEVER select a sibling instance's partner"
+    );
+    assert!(
+        process_is_under(
+            r"C:\ProgramData\FryEdgeMiner\instances\inst-1\data\FryEdgeMiner\partners\titan\titan-edge.exe",
+            &multi_roots
+        ),
+        "multi-instance orphan sweep still covers this instance's own partners dir"
+    );
+
+    let single_roots = fem_roots_for(Some(install_dir.clone()), inst1_partners.clone(), false);
+    assert_eq!(single_roots, vec![install_dir, inst1_partners]);
+}
+
+#[test]
+fn r23_rework_medium1_fryvpn_dynamic_fallback_port_range() {
+    use fem_core::integrations::fryvpn::api_port_fallback_max;
+
+    // Single-instance default keeps historical cap (8120).
+    assert_eq!(api_port_fallback_max(8088), 8120);
+    // Multi-instance preferred port gets a live +32 fallback window (not an inverted 18090..=8120 range).
+    let multi_pref = InstancePorts::for_instance(Some("inst-1")).frynode_api_port;
+    assert_eq!(multi_pref, 18089);
+    let multi_max = api_port_fallback_max(multi_pref);
+    assert_eq!(multi_max, 18121);
+    assert!(multi_pref.saturating_add(1) <= multi_max);
+    // Saturates safely near u16::MAX.
+    assert_eq!(api_port_fallback_max(65530), u16::MAX);
+
+    // Ensure fryvpn.rs uses api_port_fallback_max rather than raw ..=FRYNODE_API_PORT_FALLBACK_MAX.
+    let fryvpn_src = include_str!("../src/integrations/fryvpn.rs");
+    let non_test = fryvpn_src.split("#[cfg(test)]").next().unwrap();
+    assert!(
+        !non_test.contains("..=FRYNODE_API_PORT_FALLBACK_MAX"),
+        "fryvpn.rs must use api_port_fallback_max() instead of hardcoded ..=FRYNODE_API_PORT_FALLBACK_MAX"
+    );
+}
+
+#[test]
+fn r23_rework_medium2_sentinel_deploy_dir_and_health_check_compose_cmd() {
+    use fem_core::integrations::sentinel::resolve_local_deploy_dir_for;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let legacy_root = tmp.path().join("legacy_local");
+    let legacy_sentinel = legacy_root.join("FryEdgeMiner").join("sentinel");
+    std::fs::create_dir_all(&legacy_sentinel).unwrap();
+
+    // Multi-instance mode bypasses legacy grandfathering.
+    let multi_dir = resolve_local_deploy_dir_for(Some(legacy_root.clone()), true).unwrap();
+    assert_ne!(multi_dir, legacy_sentinel);
+    assert_eq!(
+        multi_dir,
+        fem_core::integrations::download::partners_base_dir().join("sentinel")
+    );
+
+    // Single-instance mode preserves legacy grandfathering and None error handling.
+    let single_dir = resolve_local_deploy_dir_for(Some(legacy_root), false).unwrap();
+    assert_eq!(single_dir, legacy_sentinel);
+    assert!(resolve_local_deploy_dir_for(None, false).is_err());
+
+    // health_check() must use Self::docker_compose_cmd() (zero raw docker_command() calls).
+    let sentinel_src = include_str!("../src/integrations/sentinel.rs");
+    let health_body = sentinel_src
+        .split("async fn health_check(&self) -> HealthStatus {")
+        .nth(1)
+        .expect("sentinel health_check must exist")
+        .split("async fn check_update")
+        .next()
+        .unwrap();
+    assert!(
+        !health_body.contains("docker_command()"),
+        "sentinel health_check() must use Self::docker_compose_cmd() instead of raw docker_command():\n{health_body}"
+    );
+    assert!(
+        health_body.matches("Self::docker_compose_cmd()").count() >= 2,
+        "sentinel health_check() must use Self::docker_compose_cmd() for both ps and logs"
+    );
+}
+
+#[test]
+fn r23_rework_low2_systemd_unit_avoids_deprecated_permissions_start_only() {
+    let unit = include_str!("../../packaging/systemd/fem-instance@.service");
+    assert!(
+        !unit.contains("PermissionsStartOnly"),
+        "systemd unit must not use deprecated PermissionsStartOnly=true"
+    );
+    assert!(
+        unit.contains("ExecStartPre=+"),
+        "systemd unit must use '+' prefix on privileged ExecStartPre hook"
+    );
+    assert!(
+        unit.contains("ExecStopPost=-+") || unit.contains("ExecStopPost=+-"),
+        "systemd unit must use '+' prefix alongside '-' on privileged ExecStopPost hook"
+    );
+}

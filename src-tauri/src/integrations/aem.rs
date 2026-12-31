@@ -19,6 +19,21 @@ const OLOSTEP_DOWNLOAD_URL: &str = "https://olostepbrowser.s3.us-east-1.amazonaw
 /// probe timeout (`.unwrap_or(false)`) — exactly the combination that lets
 /// a slow/failed probe read as "not running" and spawn a duplicate on top
 /// of a browser that never fully released its tray icon.
+/// Build the `Command` for spawning OlostepBrowser, injecting isolated
+/// `HOME`/`XDG_*`/`APPDATA`/`LOCALAPPDATA`/`FEM_*` env vars in multi-instance mode.
+pub fn prepare_spawn_command(
+    binary: &std::path::Path,
+    inst: Option<&crate::instance::InstanceRuntime>,
+) -> std::process::Command {
+    let mut cmd = crate::supervisor::platform::command(binary);
+    if let Some(rt) = inst {
+        for (k, v) in crate::instance::sidecar_env_for(rt, "aem") {
+            cmd.env(k, v);
+        }
+    }
+    cmd
+}
+
 #[derive(Default)]
 pub struct AemIntegration {
     child: Mutex<Option<std::process::Child>>,
@@ -64,7 +79,7 @@ impl AemIntegration {
             Ok(Ok(())) => {}
         }
         info!(binary = ?binary, "Starting OlostepBrowser");
-        let child = crate::supervisor::platform::command(&binary)
+        let child = prepare_spawn_command(&binary, crate::instance::active_instance())
             .spawn()
             .map_err(|e| crate::supervisor::process::humanize_spawn_error("OlostepBrowser", &e))?;
         // B4 (D-03): every partner FEM spawns joins the kill-on-close job,

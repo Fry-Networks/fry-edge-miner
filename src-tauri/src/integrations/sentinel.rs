@@ -5,7 +5,13 @@ use async_trait::async_trait;
 use std::path::PathBuf;
 use tracing::{info, warn};
 
-pub(crate) fn resolve_local_deploy_dir(local_data_dir: Option<PathBuf>) -> Result<PathBuf> {
+pub fn resolve_local_deploy_dir_for(
+    local_data_dir: Option<PathBuf>,
+    is_multi_instance: bool,
+) -> Result<PathBuf> {
+    if is_multi_instance {
+        return Ok(super::download::partners_base_dir().join("sentinel"));
+    }
     let base = local_data_dir.ok_or_else(|| {
         anyhow::anyhow!(
             "Could not determine this OS's local application data directory — \
@@ -16,6 +22,13 @@ pub(crate) fn resolve_local_deploy_dir(local_data_dir: Option<PathBuf>) -> Resul
         base.join("FryEdgeMiner").join("sentinel"),
         super::download::partners_base_dir().join("sentinel"),
     ))
+}
+
+pub(crate) fn resolve_local_deploy_dir(local_data_dir: Option<PathBuf>) -> Result<PathBuf> {
+    resolve_local_deploy_dir_for(
+        local_data_dir,
+        crate::instance::active_instance().is_some(),
+    )
 }
 
 fn deploy_dir() -> Result<PathBuf> {
@@ -491,16 +504,15 @@ impl Integration for SentinelIntegration {
 
                     {
                         // Try to get logs for more detail
-                        if let Ok(log_output) =
-                            crate::integrations::docker_manager::docker_command()
-                                .args([
-                                    "compose",
-                                    "-f",
-                                    &compose.to_string_lossy(),
-                                    "logs",
-                                    "sentinel-dvpnx",
-                                ])
-                                .output_bounded(crate::supervisor::platform::PROBE_TIMEOUT)
+                        if let Ok(log_output) = Self::docker_compose_cmd()
+                            .args([
+                                "compose",
+                                "-f",
+                                &compose.to_string_lossy(),
+                                "logs",
+                                "sentinel-dvpnx",
+                            ])
+                            .output_bounded(crate::supervisor::platform::PROBE_TIMEOUT)
                         {
                             let logs = format!(
                                 "{}{}",
