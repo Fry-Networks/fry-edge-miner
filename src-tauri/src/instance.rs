@@ -891,6 +891,7 @@ fn open_and_lock_exclusive(path: &Path, instance_id: &str) -> Result<File> {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .share_mode(0)
         .open(path)
         .map_err(|_| {
@@ -911,6 +912,7 @@ fn open_and_lock_exclusive(path: &Path, _instance_id: &str) -> Result<File> {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(path)?;
     Ok(file)
 }
