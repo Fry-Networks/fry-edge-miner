@@ -34,7 +34,7 @@ param(
     [Parameter(Position = 1)]
     [string]$InstanceId = '',
 
-    [ValidateSet('HyperV-vNIC', 'SecondaryIP', 'Docker-WSL2')]
+    [ValidateSet('HyperV-vNIC', 'DedicatedNic', 'SecondaryIP', 'Docker-WSL2')]
     [string]$NetworkMode = 'HyperV-vNIC',
 
     [string]$SwitchName = 'FEM-External',
@@ -267,6 +267,86 @@ function New-FemWindowsVnic {
     return $netAdapterAlias
 }
 
+function Test-FemWireRoutableIp {
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Ip)
+    if ([string]::IsNullOrWhiteSpace($Ip)) { return $false }
+    $parsed = $null
+    if (-not [System.Net.IPAddress]::TryParse($Ip.Trim(), [ref]$parsed)) { return $false }
+    if ($parsed.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { return $false }
+    $b = $parsed.GetAddressBytes()
+    # Reject unspecified (0.x), loopback (127.x), APIPA/link-local (169.254.x), multicast/reserved (>=224)
+    if ($b[0] -eq 0 -or $b[0] -eq 127 -or $b[0] -ge 224) { return $false }
+    if ($b[0] -eq 169 -and $b[1] -eq 254) { return $false }
+    return $true
+}
+
+function Test-FemRealAdapter {
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$InterfaceDescription,
+        [string]$Name = ''
+    )
+    $combined = "$InterfaceDescription $Name"
+    if ([string]::IsNullOrWhiteSpace($combined)) { return $false }
+    if ($combined -match '(?i)KM-TEST|Loopback') { return $false }
+    return $true
+}
+
+function Test-FemDhcpGuard {
+    param(
+        [Parameter(Mandatory)][bool]$DhcpEnabled,
+        [Parameter(Mandatory)][bool]$HasDefaultRoute,
+        [Parameter(Mandatory)][string]$NetworkMode
+    )
+    # Assigning a static IPv4 via New-NetIPAddress on a DHCP-enabled primary management NIC
+    # disables DHCP and drops the management lease/SSH session. Refuse before mutating.
+    if ($DhcpEnabled -and $HasDefaultRoute -and ($NetworkMode -in @('SecondaryIP', 'DedicatedNic'))) {
+        return $false
+    }
+    return $true
+}
+
+function Set-FemDedicatedNic {
+    param(
+        [string]$Adapter = '',
+        [string]$Mac = '',
+        [Parameter(Mandatory)][string]$Ip,
+        [int]$Prefix = 24
+    )
+    if (-not (Test-FemWireRoutableIp -Ip $Ip)) {
+        throw "DedicatedNic mode requires a wire-routable IPv4 address (got '$Ip'; loopback 127.0.0.0/8 and APIPA 169.254.0.0/16 are forbidden)"
+    }
+    $nic = $null
+    if (-not [string]::IsNullOrWhiteSpace($Adapter)) {
+        $nic = Get-NetAdapter -Name $Adapter -ErrorAction SilentlyContinue
+    } elseif (-not [string]::IsNullOrWhiteSpace($Mac)) {
+        $want = (ConvertTo-CanonicalMac -Mac $Mac).Replace(':', '-').ToUpperInvariant()
+        $nic = Get-NetAdapter | Where-Object { $_.MacAddress -eq $want } | Select-Object -First 1
+    }
+    if (-not $nic) {
+        throw "DedicatedNic mode could not locate real network adapter (Adapter='$Adapter' Mac='$Mac')"
+    }
+    if (-not (Test-FemRealAdapter -InterfaceDescription $nic.InterfaceDescription -Name $nic.Name)) {
+        throw "Refusing loopback/KM-TEST adapter '$($nic.Name)' ($($nic.InterfaceDescription)) -- DedicatedNic requires a real wire-routable NIC"
+    }
+    $iface = Get-NetIPInterface -InterfaceIndex $nic.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+    $dhcpOn = ($null -ne $iface -and $iface.Dhcp -eq 'Enabled')
+    $hasDefault = [bool](Get-NetRoute -InterfaceIndex $nic.ifIndex -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)
+    if (-not (Test-FemDhcpGuard -DhcpEnabled $dhcpOn -HasDefaultRoute $hasDefault -NetworkMode 'DedicatedNic')) {
+        throw "Refusing to strip DHCP on primary management NIC '$($nic.Name)' (Dhcp=Enabled + default route present)"
+    }
+    if ($dhcpOn) {
+        Set-NetIPInterface -InterfaceIndex $nic.ifIndex -AddressFamily IPv4 -Dhcp Disabled -ErrorAction SilentlyContinue
+    }
+    $existing = Get-NetIPAddress -InterfaceIndex $nic.ifIndex -IPAddress $Ip -ErrorAction SilentlyContinue
+    if (-not $existing) {
+        New-NetIPAddress -InterfaceIndex $nic.ifIndex -IPAddress $Ip -PrefixLength $Prefix -SkipAsSource $true | Out-Null
+    }
+    return [pscustomobject]@{
+        InterfaceAlias = $nic.Name
+        MacAddress     = (ConvertTo-CanonicalMac -Mac $nic.MacAddress)
+    }
+}
+
 function Add-FemSecondaryIp {
     param(
         [Parameter(Mandatory)][string]$Adapter,
@@ -275,6 +355,21 @@ function Add-FemSecondaryIp {
     )
     if ([string]::IsNullOrWhiteSpace($Adapter) -or [string]::IsNullOrWhiteSpace($Ip)) {
         throw "SecondaryIP mode requires -ParentAdapter and -IpAddress"
+    }
+    if (-not (Test-FemWireRoutableIp -Ip $Ip)) {
+        throw "SecondaryIP mode requires a wire-routable IPv4 address (got '$Ip'; loopback/APIPA rejected)"
+    }
+    $nic = Get-NetAdapter -Name $Adapter -ErrorAction SilentlyContinue
+    if ($nic) {
+        if (-not (Test-FemRealAdapter -InterfaceDescription $nic.InterfaceDescription -Name $nic.Name)) {
+            throw "Refusing loopback/KM-TEST adapter '$Adapter'"
+        }
+        $iface = Get-NetIPInterface -InterfaceIndex $nic.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+        $dhcpOn = ($null -ne $iface -and $iface.Dhcp -eq 'Enabled')
+        $hasDefault = [bool](Get-NetRoute -InterfaceIndex $nic.ifIndex -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)
+        if (-not (Test-FemDhcpGuard -DhcpEnabled $dhcpOn -HasDefaultRoute $hasDefault -NetworkMode 'SecondaryIP')) {
+            throw "Refusing SecondaryIP static assignment on DHCP-enabled primary NIC '$Adapter' -- use DedicatedNic or HyperV-vNIC to preserve DHCP"
+        }
     }
     $existing = Get-NetIPAddress -InterfaceAlias $Adapter -IPAddress $Ip -ErrorAction SilentlyContinue
     if (-not $existing) {
@@ -368,6 +463,10 @@ switch ($Action) {
         $ifaceAlias = ''
         if ($NetworkMode -eq 'HyperV-vNIC') {
             $ifaceAlias = New-FemWindowsVnic -Id $InstanceId -Mac $mac -Switch $SwitchName -Parent $ParentAdapter -Ip $IpAddress -Prefix $PrefixLength -Gw $Gateway
+        } elseif ($NetworkMode -eq 'DedicatedNic') {
+            $res = Set-FemDedicatedNic -Adapter $ParentAdapter -Mac $MacAddress -Ip $IpAddress -Prefix $PrefixLength
+            $ifaceAlias = $res.InterfaceAlias
+            $mac = $res.MacAddress
         } elseif ($NetworkMode -eq 'SecondaryIP') {
             $ifaceAlias = Add-FemSecondaryIp -Adapter $ParentAdapter -Ip $IpAddress -Prefix $PrefixLength
         }
@@ -429,7 +528,7 @@ switch ($Action) {
             $meta = Get-Content -Path $paths.MetaPath -Raw | ConvertFrom-Json
             if ($meta.network_mode -eq 'HyperV-vNIC' -and (Get-Command Remove-VMNetworkAdapter -ErrorAction SilentlyContinue)) {
                 Remove-VMNetworkAdapter -ManagementOS -Name "FEM-$InstanceId" -ErrorAction SilentlyContinue
-            } elseif ($meta.network_mode -eq 'SecondaryIP' -and $meta.bind_ip -and (Get-Command Remove-NetIPAddress -ErrorAction SilentlyContinue)) {
+            } elseif (($meta.network_mode -in @('SecondaryIP', 'DedicatedNic')) -and $meta.bind_ip -and (Get-Command Remove-NetIPAddress -ErrorAction SilentlyContinue)) {
                 Remove-NetIPAddress -InterfaceAlias $meta.interface_alias -IPAddress $meta.bind_ip -Confirm:$false -ErrorAction SilentlyContinue
             }
         }
