@@ -1,10 +1,16 @@
+# Filecoin / Checker Node deployment template.
+# Upstream network status (verified 2026-12-31): filstation.app, api.filspark.com,
+# and station-wallet-screening.fly.dev return DNS NXDOMAIN; checker.network serves
+# an expired-domain parking page. `restart: on-failure:3` prevents infinite
+# crash-loops when upstream wallet screening cannot resolve. Multi-instance mode
+# rewrites `container_name`, `com.docker.compose.project`, and `checker_local`.
 version: '3.8'
 
 services:
   checker-node:
     image: ghcr.io/checkernetwork/node:latest@sha256:451f47322df725d1ef5aa0aed3e0e2e56fb3e5461ffd5eecfbfd70cfc609e63c
     container_name: filecoin_checker_node
-    restart: unless-stopped
+    restart: on-failure:3
     # The image has no /home/node/.local, so Docker creates the mount point
     # root-owned and the default `node` user cannot write its state there.
     # Running as root keeps the state dir writable inside the container.
