@@ -8,12 +8,16 @@
 //! - Source-IP bound `ApiClient` + mock `ZEUS00` `hardware_exe_api` (`POST /installations`, `POST /leases`, `GET /installations/ip/{ip}/status`)
 //! - Simultaneous 2-instance `fem-daemon` HTTP `/health` & `/api/instance` verification
 
+#[cfg(feature = "daemon")]
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
+#[cfg(feature = "daemon")]
 use fem_core::api::client::ApiClient;
-use fem_core::api::types::{InstallationHeartbeat, LeaseAction, MultiInstanceHeartbeat};
+#[cfg(feature = "daemon")]
+use fem_core::api::types::LeaseAction;
+use fem_core::api::types::{InstallationHeartbeat, MultiInstanceHeartbeat};
 use fem_core::instance::{
     container_name_for, effective_hostname_for, generate_laa_mac, keychain_service_name,
     parse_instance_id_from_args_and_env, sidecar_env_for, validate_instance_id,
@@ -846,7 +850,12 @@ fn r23_rework_high2_aem_and_space_acres_sidecar_isolation() {
     let aem_cmd = aem::prepare_spawn_command(Path::new("/usr/bin/true"), Some(&r1));
     let aem_envs: std::collections::HashMap<String, String> = aem_cmd
         .get_envs()
-        .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+        .filter_map(|(k, v)| {
+            Some((
+                k.to_string_lossy().into_owned(),
+                v?.to_string_lossy().into_owned(),
+            ))
+        })
         .collect();
     assert_eq!(
         aem_envs.get("FEM_INSTANCE_ID").map(String::as_str),
@@ -881,7 +890,12 @@ fn r23_rework_high2_aem_and_space_acres_sidecar_isolation() {
     let sa_cmd = space_acres::prepare_spawn_command(Path::new("/usr/bin/true"), Some(&r1));
     let sa_envs: std::collections::HashMap<String, String> = sa_cmd
         .get_envs()
-        .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+        .filter_map(|(k, v)| {
+            Some((
+                k.to_string_lossy().into_owned(),
+                v?.to_string_lossy().into_owned(),
+            ))
+        })
         .collect();
     assert_eq!(
         sa_envs.get("FEM_INSTANCE_ID").map(String::as_str),
@@ -922,7 +936,9 @@ fn r23_rework_high2_aem_and_space_acres_sidecar_isolation() {
         .unwrap();
     let guard_pos = stop_body
         .find("crate::instance::active_instance().is_some()")
-        .expect("space_acres stop() must guard global kill sweep behind active_instance().is_some()");
+        .expect(
+            "space_acres stop() must guard global kill sweep behind active_instance().is_some()",
+        );
     let sweep_pos = stop_body
         .find("taskkill")
         .expect("single-instance adoption fallback must remain after the guard");
@@ -981,11 +997,15 @@ fn r23_rework_high3_and_low1_windows_overrides_cli_flags_and_orphan_sweep() {
     .unwrap();
     assert_eq!(rt.paths.config_dir, win_cfg);
     assert_eq!(rt.paths.data_dir, win_data);
-    assert_eq!(rt.paths.run_dir, state_root.join("instances/inst-1/run"));
+    assert_eq!(
+        rt.paths.run_dir,
+        state_root.join("instances").join("inst-1").join("run")
+    );
     assert!(
         !rt.paths
             .run_dir
             .to_string_lossy()
+            .replace('\\', "/")
             .contains("instances/inst-1/instances/inst-1"),
         "must never double-nest instances/<id>: {:?}",
         rt.paths.run_dir
@@ -1033,9 +1053,8 @@ fn r23_rework_high3_and_low1_windows_overrides_cli_flags_and_orphan_sweep() {
 
     // (c) Orphan sweep fem_roots_for excludes shared install dir in multi-instance mode.
     let install_dir = PathBuf::from(r"C:\Program Files\Fry Edge Miner");
-    let inst1_partners = PathBuf::from(
-        r"C:\ProgramData\FryEdgeMiner\instances\inst-1\data\FryEdgeMiner\partners",
-    );
+    let inst1_partners =
+        PathBuf::from(r"C:\ProgramData\FryEdgeMiner\instances\inst-1\data\FryEdgeMiner\partners");
     let multi_roots = fem_roots_for(Some(install_dir.clone()), inst1_partners.clone(), true);
     assert_eq!(multi_roots, vec![inst1_partners.clone()]);
     assert!(
@@ -1143,5 +1162,82 @@ fn r23_rework_low2_systemd_unit_avoids_deprecated_permissions_start_only() {
     assert!(
         unit.contains("ExecStopPost=-+") || unit.contains("ExecStopPost=+-"),
         "systemd unit must use '+' prefix alongside '-' on privileged ExecStopPost hook"
+    );
+}
+
+#[test]
+fn r23_r2_fryvpn_active_api_port_defaults_to_preferred() {
+    use fem_core::integrations::fryvpn::resolve_active_api_port;
+
+    // Pure resolution behavior: 0 falls back to preferred port (single-instance 8088 or multi-instance 18089+);
+    // explicit non-zero active port is preserved.
+    assert_eq!(resolve_active_api_port(0, 8088), 8088);
+    assert_eq!(resolve_active_api_port(0, 18089), 18089);
+    assert_eq!(resolve_active_api_port(18095, 18089), 18095);
+
+    let fryvpn_src = include_str!("../src/integrations/fryvpn.rs");
+    assert!(
+        fryvpn_src.contains("static ACTIVE_API_PORT: AtomicU16 = AtomicU16::new(0);"),
+        "fryvpn.rs must initialize ACTIVE_API_PORT to 0 so co-located default+multi instances never default-probe port 8088"
+    );
+    assert!(
+        fryvpn_src.contains("ACTIVE_API_PORT.store(0, Ordering::Relaxed);"),
+        "fryvpn.rs stop() must reset ACTIVE_API_PORT to 0 rather than FRYNODE_API_PORT (8088)"
+    );
+    let active_fn = fryvpn_src
+        .split("pub(crate) fn active_api_port() -> u16 {")
+        .nth(1)
+        .expect("active_api_port() must exist")
+        .split("fn preferred_api_port()")
+        .next()
+        .unwrap();
+    assert!(
+        active_fn.contains("preferred_api_port()"),
+        "active_api_port() must fall back to preferred_api_port() when ACTIVE_API_PORT == 0:\n{active_fn}"
+    );
+}
+
+#[test]
+fn r23_r2_diiisco_compose_yaml_normalizes_crlf() {
+    use fem_core::integrations::diiisco::effective_compose_yaml_from;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let r1 = InstanceRuntime::initialize(
+        tmp.path(),
+        "inst-1",
+        None,
+        None,
+        InstanceNetwork {
+            bind_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 203, 77, 31))),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    // Simulate a Windows git autocrlf checkout where docker-compose.yml has CRLF line endings.
+    let crlf_template = include_str!("../src/integrations/diiisco_deploy/docker-compose.yml")
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n");
+    assert!(crlf_template.contains("container_name: diiisco-ollama\r\n"));
+
+    let rendered_multi = effective_compose_yaml_from(&crlf_template, Some(&r1));
+    assert!(
+        !rendered_multi.contains("\r\n"),
+        "rendered multi-instance compose YAML must not contain stray CRLF"
+    );
+    assert!(
+        rendered_multi.contains("container_name: diiisco-ollama-inst-1\n"),
+        "CRLF input must still rewrite diiisco-ollama container_name:\n{rendered_multi}"
+    );
+    assert!(
+        rendered_multi.contains("aliases:\n          - diiisco-ollama\n"),
+        "CRLF input must still inject diiisco-ollama network alias:\n{rendered_multi}"
+    );
+
+    let rendered_single = effective_compose_yaml_from(&crlf_template, None);
+    assert!(
+        rendered_single.contains("container_name: diiisco-ollama\n"),
+        "single-instance compose YAML must normalize CRLF cleanly"
     );
 }

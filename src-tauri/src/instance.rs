@@ -211,9 +211,8 @@ where
     out.network.bind_interface = non_empty(get_env("FEM_BIND_INTERFACE"));
     out.network.external_ip = non_empty(get_env("FEM_EXTERNAL_IP"));
     if let Some(raw) = non_empty(get_env("FEM_MAC_ADDRESS")) {
-        out.network.mac_address = Some(
-            validate_unicast_mac(&raw).map_err(|e| format!("invalid FEM_MAC_ADDRESS: {e}"))?,
-        );
+        out.network.mac_address =
+            Some(validate_unicast_mac(&raw).map_err(|e| format!("invalid FEM_MAC_ADDRESS: {e}"))?);
     }
     out.network.docker_network = non_empty(get_env("FEM_DOCKER_NETWORK"));
     out.hostname = non_empty(get_env("FEM_HOSTNAME"));
@@ -808,6 +807,7 @@ impl InstanceRuntime {
     }
 
     /// Build a `MultiInstanceHeartbeat` ready for `POST /installations/{key}/installations/{id}`.
+    #[cfg_attr(feature = "desktop", allow(dead_code))]
     pub fn build_heartbeat(
         &self,
         miner_key: &str,
@@ -842,6 +842,7 @@ impl InstanceRuntime {
 pub struct InstanceLock {
     #[allow(dead_code)]
     file: File,
+    #[allow(dead_code)]
     pub path: PathBuf,
 }
 

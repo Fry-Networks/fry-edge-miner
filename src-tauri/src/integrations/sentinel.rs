@@ -25,10 +25,7 @@ pub fn resolve_local_deploy_dir_for(
 }
 
 pub(crate) fn resolve_local_deploy_dir(local_data_dir: Option<PathBuf>) -> Result<PathBuf> {
-    resolve_local_deploy_dir_for(
-        local_data_dir,
-        crate::instance::active_instance().is_some(),
-    )
+    resolve_local_deploy_dir_for(local_data_dir, crate::instance::active_instance().is_some())
 }
 
 fn deploy_dir() -> Result<PathBuf> {

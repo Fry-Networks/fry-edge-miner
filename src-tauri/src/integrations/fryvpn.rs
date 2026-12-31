@@ -18,7 +18,7 @@ static LAST_WORKING_ALGOD_SERVER: Mutex<Option<String>> = Mutex::new(None);
 /// The preferred port frynode is started on (`-api-port`) and the one FEM probes.
 const FRYNODE_API_PORT: u16 = 8088;
 const FRYNODE_API_PORT_FALLBACK_MAX: u16 = 8120;
-static ACTIVE_API_PORT: AtomicU16 = AtomicU16::new(FRYNODE_API_PORT);
+static ACTIVE_API_PORT: AtomicU16 = AtomicU16::new(0);
 const FRYNODE_VERSION: &str = "0.1.0";
 
 /// Upper bound of the fallback port range for `preferred_port`.
@@ -67,8 +67,19 @@ pub(crate) fn is_offchain_no_algo_mode() -> bool {
     OFFCHAIN_NO_ALGO_MODE.load(Ordering::SeqCst)
 }
 
+pub fn resolve_active_api_port(stored: u16, preferred: u16) -> u16 {
+    if stored == 0 {
+        preferred
+    } else {
+        stored
+    }
+}
+
 pub(crate) fn active_api_port() -> u16 {
-    ACTIVE_API_PORT.load(Ordering::Relaxed)
+    resolve_active_api_port(
+        ACTIVE_API_PORT.load(Ordering::Relaxed),
+        preferred_api_port(),
+    )
 }
 
 fn preferred_api_port() -> u16 {
@@ -1816,7 +1827,7 @@ impl Integration for FryVpnIntegration {
             sup.stop_integration("fryvpn")
                 .map_err(|e| anyhow::anyhow!("Failed to stop frynode: {}", e))?;
         }
-        ACTIVE_API_PORT.store(FRYNODE_API_PORT, Ordering::Relaxed);
+        ACTIVE_API_PORT.store(0, Ordering::Relaxed);
         info!("Fry dVPN stopped");
         Ok(())
     }

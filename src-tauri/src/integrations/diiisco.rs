@@ -96,10 +96,13 @@ fn effective_diiisco_probe_url() -> String {
     PROBE_URL.to_string()
 }
 
-pub fn effective_compose_yaml_for(inst: Option<&crate::instance::InstanceRuntime>) -> String {
-    let base = include_str!("diiisco_deploy/docker-compose.yml");
+pub fn effective_compose_yaml_from(
+    raw_base: &str,
+    inst: Option<&crate::instance::InstanceRuntime>,
+) -> String {
+    let base = raw_base.replace("\r\n", "\n");
     let Some(inst) = inst else {
-        return base.to_string();
+        return base;
     };
     let id = &inst.id;
     let host = inst.local_http_host();
@@ -132,6 +135,10 @@ pub fn effective_compose_yaml_for(inst: Option<&crate::instance::InstanceRuntime
         "name: diiisco_node_data",
         &format!("name: diiisco_node_data_{id}"),
     )
+}
+
+pub fn effective_compose_yaml_for(inst: Option<&crate::instance::InstanceRuntime>) -> String {
+    effective_compose_yaml_from(include_str!("diiisco_deploy/docker-compose.yml"), inst)
 }
 
 fn effective_compose_yaml() -> String {
@@ -373,10 +380,7 @@ pub fn resolve_local_deploy_dir_for(
 }
 
 fn resolve_local_deploy_dir(local_data_dir: Option<PathBuf>) -> Result<PathBuf> {
-    resolve_local_deploy_dir_for(
-        local_data_dir,
-        crate::instance::active_instance().is_some(),
-    )
+    resolve_local_deploy_dir_for(local_data_dir, crate::instance::active_instance().is_some())
 }
 
 /// diiisco panic fix: a missing OS data directory used to `.expect()` here,
@@ -445,8 +449,9 @@ fn compose_file() -> Result<PathBuf> {
 /// never "absent".
 fn image_built() -> diiisco_rebuild::ImageState {
     use diiisco_rebuild::ImageState;
-    let latest_ref =
-        diiisco_rebuild::latest_ref_for(crate::instance::active_instance().map(|rt| rt.id.as_str()));
+    let latest_ref = diiisco_rebuild::latest_ref_for(
+        crate::instance::active_instance().map(|rt| rt.id.as_str()),
+    );
     match crate::integrations::docker_manager::docker_command()
         .args(["images", "-q", latest_ref.as_str()])
         .output_bounded(crate::supervisor::platform::PROBE_TIMEOUT)
