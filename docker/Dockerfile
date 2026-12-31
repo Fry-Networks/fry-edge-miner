@@ -59,6 +59,12 @@ ENV FEM_BIND_ADDR=0.0.0.0:9191 \
     FEM_CONFIG_DIR=/var/lib/fry-edge-miner/config \
     FEM_DATA_DIR=/var/lib/fry-edge-miner/data \
     FEM_UI_DIR=/usr/share/fry-edge-miner/ui \
+    FEM_INSTANCE_ID="" \
+    FEM_BIND_IP="" \
+    FEM_BIND_INTERFACE="" \
+    FEM_MAC_ADDRESS="" \
+    FEM_EXTERNAL_IP="" \
+    FEM_HOSTNAME="" \
     FRYNODE_BIN=/usr/local/bin/frynode \
     RUST_LOG=info
 
@@ -68,6 +74,6 @@ VOLUME ["/var/lib/fry-edge-miner"]
 EXPOSE 9191/tcp 51820/udp
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:9191/health || exit 1
+    CMD sh -c 'HOST="${FEM_BIND_IP:-127.0.0.1}"; PORT="${FEM_BIND_ADDR##*:}"; curl -fsS "http://${HOST}:${PORT:-9191}/health" || curl -fsS http://127.0.0.1:9191/health' || exit 1
 
 ENTRYPOINT ["/usr/local/bin/fem-daemon"]

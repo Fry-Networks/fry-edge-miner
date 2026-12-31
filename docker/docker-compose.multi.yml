@@ -1,0 +1,89 @@
+# Production multi-instance Fry Edge Miner Docker Compose template (macvlan)
+#
+# Each FEM container receives:
+#   - Its own distinct locally-administered unicast MAC address (`02:46:45:4d:...`)
+#   - Its own distinct static LAN IPv4 address on the physical subnet
+#   - Its own unique hostname, synthetic machine-id/hardware-uuid/keychain namespace
+#   - Its own isolated persistent volume (`/var/lib/fry-edge-miner`)
+#
+# Usage:
+#   1. Copy/edit subnet, gateway, parent NIC, and static IPs below (or generate
+#      dynamically via `scripts/multi-instance/fem-multi-docker.sh generate`).
+#   2. `docker compose -f docker/docker-compose.multi.yml up -d`
+#   3. Optional (host-to-container access on Linux): run
+#      `sudo scripts/multi-instance/fem-macvlan-host-shim.sh up ...`
+
+services:
+  fem-inst-1:
+    image: ghcr.io/fry-networks/fry-edge-miner:${FEM_VERSION:-0.4.48}
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: fem-inst-1
+    hostname: fem-inst-1
+    mac_address: ${FEM_INST1_MAC:-02:46:45:4d:00:01}
+    restart: unless-stopped
+    environment:
+      - FEM_INSTANCE_ID=inst-1
+      - FEM_BIND_ADDR=0.0.0.0:9191
+      - FEM_BIND_IP=${FEM_INST1_IP:-192.168.1.201}
+      - FEM_BIND_INTERFACE=eth0
+      - FEM_EXTERNAL_IP=${FEM_INST1_EXTERNAL_IP:-}
+      - FEM_MAC_ADDRESS=${FEM_INST1_MAC:-02:46:45:4d:00:01}
+      - FEM_HOSTNAME=fem-inst-1
+      - FEM_CONFIG_DIR=/var/lib/fry-edge-miner/config
+      - FEM_DATA_DIR=/var/lib/fry-edge-miner/data
+      - FEM_UI_DIR=/usr/share/fry-edge-miner/ui
+      - RUST_LOG=info
+    volumes:
+      - fem-state-inst-1:/var/lib/fry-edge-miner
+    networks:
+      fem_macvlan:
+        ipv4_address: ${FEM_INST1_IP:-192.168.1.201}
+    # Uncomment for live WireGuard kernel/tun egress inside each instance:
+    # cap_add:
+    #   - NET_ADMIN
+    # devices:
+    #   - /dev/net/tun:/dev/net/tun
+
+  fem-inst-2:
+    image: ghcr.io/fry-networks/fry-edge-miner:${FEM_VERSION:-0.4.48}
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: fem-inst-2
+    hostname: fem-inst-2
+    mac_address: ${FEM_INST2_MAC:-02:46:45:4d:00:02}
+    restart: unless-stopped
+    environment:
+      - FEM_INSTANCE_ID=inst-2
+      - FEM_BIND_ADDR=0.0.0.0:9191
+      - FEM_BIND_IP=${FEM_INST2_IP:-192.168.1.202}
+      - FEM_BIND_INTERFACE=eth0
+      - FEM_EXTERNAL_IP=${FEM_INST2_EXTERNAL_IP:-}
+      - FEM_MAC_ADDRESS=${FEM_INST2_MAC:-02:46:45:4d:00:02}
+      - FEM_HOSTNAME=fem-inst-2
+      - FEM_CONFIG_DIR=/var/lib/fry-edge-miner/config
+      - FEM_DATA_DIR=/var/lib/fry-edge-miner/data
+      - FEM_UI_DIR=/usr/share/fry-edge-miner/ui
+      - RUST_LOG=info
+    volumes:
+      - fem-state-inst-2:/var/lib/fry-edge-miner
+    networks:
+      fem_macvlan:
+        ipv4_address: ${FEM_INST2_IP:-192.168.1.202}
+
+networks:
+  fem_macvlan:
+    driver: macvlan
+    driver_opts:
+      parent: ${FEM_MACVLAN_PARENT:-eth0}
+    ipam:
+      config:
+        - subnet: ${FEM_MACVLAN_SUBNET:-192.168.1.0/24}
+          gateway: ${FEM_MACVLAN_GATEWAY:-192.168.1.1}
+          ip_range: ${FEM_MACVLAN_IP_RANGE:-192.168.1.200/29}
+
+volumes:
+  fem-state-inst-1:
+  fem-state-inst-2:

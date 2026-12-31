@@ -910,6 +910,9 @@ impl SpaceAcresIntegration {
                 return running;
             }
         }
+        if crate::instance::active_instance().is_some() {
+            return false;
+        }
         Self::image_name_probe()
     }
 

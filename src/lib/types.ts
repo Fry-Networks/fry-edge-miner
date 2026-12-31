@@ -115,6 +115,24 @@ export interface PocSlot {
   multiplier: number
 }
 
+export interface InstanceInfo {
+  multi_instance: boolean
+  instance_id: string | null
+  machine_id: string | null
+  hardware_uuid: string | null
+  hostname: string | null
+  serial_number: string | null
+  telemetry_id: string | null
+  mac_address: string | null
+  bind_ip: string | null
+  bind_interface: string | null
+  external_ip: string | null
+  docker_network: string | null
+  keychain_service: string
+  config_dir: string
+  data_dir: string
+}
+
 export interface DeviceInfo {
   miner_key: string | null
   wallet_address: string | null

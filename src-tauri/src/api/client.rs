@@ -95,16 +95,31 @@ pub struct ApiClient {
 
 impl ApiClient {
     pub fn new(base_url: String, bearer_token: String) -> Self {
-        let http = Client::builder()
+        let (bind_ip, bind_iface) = crate::instance::active_instance()
+            .map(|rt| (rt.network.bind_ip, rt.network.bind_interface.as_deref()))
+            .unwrap_or((None, None));
+        Self::new_with_network(base_url, bearer_token, bind_ip, bind_iface)
+            .expect("failed to build HTTP client")
+    }
+
+    /// Build an `ApiClient` optionally source-bound to an instance local IP
+    /// (`local_address`) and/or Linux network interface (`SO_BINDTODEVICE`).
+    pub fn new_with_network(
+        base_url: String,
+        bearer_token: String,
+        bind_ip: Option<std::net::IpAddr>,
+        bind_interface: Option<&str>,
+    ) -> Result<Self, ApiError> {
+        let builder = Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .expect("failed to build HTTP client");
-        Self {
+            .timeout(Duration::from_secs(30));
+        let builder = crate::instance::apply_network_binding(builder, bind_ip, bind_interface);
+        let http = builder.build()?;
+        Ok(Self {
             base_url,
             bearer_token: Arc::new(RwLock::new(bearer_token)),
             http,
-        }
+        })
     }
 
     pub fn set_bearer_token(&self, token: String) {

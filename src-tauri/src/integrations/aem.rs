@@ -152,10 +152,26 @@ impl AemIntegration {
                 return running;
             }
         }
+        if crate::instance::active_instance().is_some() {
+            // Multi-instance mode tracks only this instance's own child handle
+            // so sibling FEM instances never adopt or kill each other's browser.
+            return false;
+        }
         Self::image_name_probe()
     }
 
     fn olostep_config_path() -> Option<PathBuf> {
+        if let Some(inst) = crate::instance::active_instance() {
+            return Some(
+                inst.paths
+                    .home_dir
+                    .join("aem")
+                    .join("AppData")
+                    .join("Roaming")
+                    .join("Olostep-Browser")
+                    .join("config.json"),
+            );
+        }
         dirs::config_dir().map(|d| d.join("Olostep-Browser").join("config.json"))
     }
 
@@ -449,6 +465,16 @@ impl Integration for AemIntegration {
     }
 
     async fn stop(&self) -> Result<()> {
+        if crate::instance::active_instance().is_some() {
+            if let Ok(mut guard) = self.child.lock() {
+                if let Some(mut child) = guard.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            info!("Stopped instance-scoped OlostepBrowser child");
+            return Ok(());
+        }
         // BUG 10 (Discord: ~380 ghost tray icons — a graceless `/F` kill
         // left the tray-icon shell notification undelivered, so Explorer
         // kept a stale icon around per kill). Graceful first: `/T` (whole

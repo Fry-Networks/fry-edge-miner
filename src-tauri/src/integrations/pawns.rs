@@ -121,7 +121,17 @@ impl PawnsIntegration {
     /// because it was unwritable — made FEM read a DIFFERENT log and report
     /// "needs your consent" from a device that had consented, with no restart
     /// involved.
+    fn effective_container_name() -> String {
+        crate::instance::container_name_for(
+            PAWNS_CONTAINER,
+            crate::instance::active_instance().map(|i| i.id.as_str()),
+        )
+    }
+
     fn stable_consent_log() -> PathBuf {
+        if crate::instance::active_instance().is_some() {
+            return Self::consent_log();
+        }
         super::download::default_partners_base_dir()
             .join("pawns")
             .join("consent-log.jsonl")
@@ -338,6 +348,9 @@ impl PawnsIntegration {
     }
 
     fn host_label() -> String {
+        if let Some(inst) = crate::instance::active_instance() {
+            return inst.identity.hostname.clone();
+        }
         std::env::var("COMPUTERNAME")
             .ok()
             .filter(|s| !s.is_empty())
@@ -363,8 +376,9 @@ impl PawnsIntegration {
     /// Observably identical to the old `stop()` for a user disable, so the
     /// §5.8 withdrawal record is unchanged for the case that actually is one.
     async fn stop_inner(&self, reason: StopReason) -> Result<()> {
+        let container_name = Self::effective_container_name();
         let output = crate::integrations::docker_manager::docker_command()
-            .args(["rm", "-f", PAWNS_CONTAINER])
+            .args(["rm", "-f", &container_name])
             .output_bounded(PROBE_TIMEOUT);
         match output {
             Ok(o) if o.status.success() => info!("Pawns.app agent stopped — sharing ended"),
@@ -430,8 +444,9 @@ impl PawnsIntegration {
 
     /// `running` / `exited` / … for the managed container, or None when absent.
     fn container_state() -> Option<String> {
+        let container_name = Self::effective_container_name();
         let output = crate::integrations::docker_manager::docker_command()
-            .args(["inspect", "-f", "{{.State.Status}}", PAWNS_CONTAINER])
+            .args(["inspect", "-f", "{{.State.Status}}", &container_name])
             .output_bounded(PROBE_TIMEOUT)
             .ok()?;
         if !output.status.success() {
@@ -446,8 +461,9 @@ impl PawnsIntegration {
     }
 
     fn container_logs(tail: &str) -> Option<String> {
+        let container_name = Self::effective_container_name();
         let output = crate::integrations::docker_manager::docker_command()
-            .args(["logs", "--tail", tail, PAWNS_CONTAINER])
+            .args(["logs", "--tail", tail, &container_name])
             .output_bounded(PROBE_TIMEOUT)
             .ok()?;
         Some(format!(
@@ -862,8 +878,9 @@ impl Integration for PawnsIntegration {
 
         // Drop any container left from a previous run so the fixed name is free
         // and the agent restarts with current credentials.
+        let container_name = Self::effective_container_name();
         let _ = crate::integrations::docker_manager::docker_command()
-            .args(["rm", "-f", PAWNS_CONTAINER])
+            .args(["rm", "-f", &container_name])
             .output_bounded(PROBE_TIMEOUT);
 
         let device_name = Self::device_name();
@@ -871,26 +888,47 @@ impl Integration for PawnsIntegration {
         info!(
             device_name = %device_name,
             device_id = %device_id,
+            container = %container_name,
             "Starting Pawns.app agent"
         );
+
+        let mut docker_args: Vec<String> = vec![
+            "run".to_string(),
+            "-d".to_string(),
+            "--name".to_string(),
+            container_name,
+            "--restart".to_string(),
+            "unless-stopped".to_string(),
+        ];
+        if let Some(inst) = crate::instance::active_instance() {
+            docker_args.push("--hostname".to_string());
+            docker_args.push(inst.identity.hostname.clone());
+            if let Some(ref net) = inst.network.docker_network {
+                docker_args.push("--network".to_string());
+                docker_args.push(net.clone());
+                if let Some(ip) = inst.network.bind_ip {
+                    if !ip.is_unspecified() && !ip.is_loopback() {
+                        docker_args.push("--ip".to_string());
+                        docker_args.push(ip.to_string());
+                    }
+                }
+            }
+            docker_args.push("--mac-address".to_string());
+            docker_args.push(inst.identity.mac_address.clone());
+        }
+        docker_args.extend([
+            PAWNS_IMAGE.to_string(),
+            format!("-email={}", email),
+            format!("-password={}", password),
+            format!("-device-name={}", device_name),
+            format!("-device-id={}", device_id),
+            "-accept-tos".to_string(),
+        ]);
 
         // Credentials are passed as arguments because the agent takes no other
         // input; they are never logged and never written to disk.
         let output = crate::integrations::docker_manager::docker_command()
-            .args([
-                "run",
-                "-d",
-                "--name",
-                PAWNS_CONTAINER,
-                "--restart",
-                "unless-stopped",
-                PAWNS_IMAGE,
-                &format!("-email={}", email),
-                &format!("-password={}", password),
-                &format!("-device-name={}", device_name),
-                &format!("-device-id={}", device_id),
-                "-accept-tos",
-            ])
+            .args(&docker_args)
             .output_bounded(LONG_TIMEOUT)?;
 
         if !output.status.success() {

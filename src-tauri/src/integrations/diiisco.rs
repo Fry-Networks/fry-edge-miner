@@ -39,10 +39,87 @@ fn node_container_ps_args() -> Vec<&'static str> {
     ]
 }
 
+/// Effective Diiisco host port (8181 in single-instance mode; instance-scoped in multi-instance mode).
+fn effective_diiisco_port() -> u16 {
+    std::env::var("DIIISCO_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .or_else(|| crate::instance::active_instance().map(|rt| rt.ports.diiisco_port))
+        .unwrap_or(8181)
+}
+
+fn effective_diiisco_health_url() -> String {
+    if let Some(inst) = crate::instance::active_instance() {
+        return format!(
+            "http://{}:{}/health",
+            inst.local_http_host(),
+            effective_diiisco_port()
+        );
+    }
+    HEALTH_URL.to_string()
+}
+
+fn effective_diiisco_probe_url() -> String {
+    if let Some(inst) = crate::instance::active_instance() {
+        return format!(
+            "http://{}:{}/v1/models",
+            inst.local_http_host(),
+            effective_diiisco_port()
+        );
+    }
+    PROBE_URL.to_string()
+}
+
+fn effective_compose_yaml() -> String {
+    let base = include_str!("diiisco_deploy/docker-compose.yml");
+    let Some(inst) = crate::instance::active_instance() else {
+        return base.to_string();
+    };
+    let id = &inst.id;
+    let host = inst.local_http_host();
+    let port = effective_diiisco_port();
+    base.replace(
+        "container_name: diiisco-ollama-init",
+        &format!("container_name: diiisco-ollama-init-{id}"),
+    )
+    .replace(
+        "container_name: diiisco-ollama\n",
+        &format!("container_name: diiisco-ollama-{id}\n"),
+    )
+    .replace(
+        "container_name: diiisco-node",
+        &format!("container_name: diiisco-node-{id}"),
+    )
+    .replace("127.0.0.1:8181:8181", &format!("{host}:{port}:8181"))
+    .replace(
+        "name: diiisco_ollama_models",
+        &format!("name: diiisco_ollama_models_{id}"),
+    )
+    .replace(
+        "name: diiisco_node_data",
+        &format!("name: diiisco_node_data_{id}"),
+    )
+}
+
 /// Is the `diiisco-node` container running? `None` = docker could not say.
 fn node_container_running() -> Option<bool> {
+    let args: Vec<String> = match crate::instance::active_instance() {
+        Some(inst) => vec![
+            "ps".to_string(),
+            "--filter".to_string(),
+            format!("name=^/?diiisco-node-{}$", inst.id),
+            "--filter".to_string(),
+            "status=running".to_string(),
+            "-q".to_string(),
+        ],
+        None => node_container_ps_args()
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+    };
     let out = crate::integrations::docker_manager::docker_command()
-        .args(node_container_ps_args())
+        .args(&args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .output_bounded(crate::supervisor::platform::PROBE_TIMEOUT)
@@ -385,7 +462,7 @@ impl Integration for DiiiscoIntegration {
         tokio::fs::create_dir_all(&node_dir).await?;
         tokio::fs::write(
             deploy_dir.join("docker-compose.yml"),
-            include_str!("diiisco_deploy/docker-compose.yml"),
+            effective_compose_yaml(),
         )
         .await?;
         tokio::fs::write(
@@ -590,7 +667,7 @@ impl Integration for DiiiscoIntegration {
         // whenever the file exists — so a machine that installed an older build
         // would keep its stale compose forever and never pick up fixes like
         // dropping the conflicting 11434 publish.
-        tokio::fs::write(&compose, include_str!("diiisco_deploy/docker-compose.yml")).await?;
+        tokio::fs::write(&compose, effective_compose_yaml()).await?;
         // Same for the Dockerfile: it is rewritten from the embedded copy here and
         // again before every build, so any build (a missing image, or the
         // enabled upgrade rebuild) uses the pinned source this binary carries.
@@ -684,9 +761,10 @@ impl Integration for DiiiscoIntegration {
             warn!("No DIIISCO_BEARER_TOKEN set — health check may fail");
         }
         let client = reqwest::Client::new();
+        let health_url = effective_diiisco_health_url();
         let probe = match tokio::time::timeout(
             tokio::time::Duration::from_secs(5),
-            client.get(HEALTH_URL).bearer_auth(token).send(),
+            client.get(&health_url).bearer_auth(token).send(),
         )
         .await
         {
@@ -764,6 +842,12 @@ fn node_cmd(
         .env("ALGO_MNEMONIC", algo_mnemonic)
         .env("DIIISCO_API_KEY", bearer)
         .current_dir(deploy);
+    if let Some(inst) = crate::instance::active_instance() {
+        c.env(
+            "COMPOSE_PROJECT_NAME",
+            crate::instance::compose_project_for("fem-diiisco", Some(&inst.id)),
+        );
+    }
     match tag {
         Some(t) => {
             c.env("DIIISCO_IMAGE_TAG", t);
@@ -1006,8 +1090,9 @@ impl diiisco_rebuild::NodeOps for DockerNode {
             if self.stop_requested() {
                 return false;
             }
-            let with_key = http_status(client.get(PROBE_URL).bearer_auth(&self.bearer)).await;
-            let no_key = http_status(client.get(PROBE_URL)).await;
+            let probe_url = effective_diiisco_probe_url();
+            let with_key = http_status(client.get(&probe_url).bearer_auth(&self.bearer)).await;
+            let no_key = http_status(client.get(&probe_url)).await;
             if diiisco_rebuild::probe_verdict(with_key, no_key) {
                 return true;
             }

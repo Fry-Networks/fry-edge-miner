@@ -140,6 +140,56 @@ pub struct InstallationHeartbeat {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiInstanceHeartbeat {
+    #[serde(flatten)]
+    pub heartbeat: InstallationHeartbeat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_ip: Option<String>,
+}
+
+impl MultiInstanceHeartbeat {
+    pub fn from_heartbeat(
+        heartbeat: &InstallationHeartbeat,
+        instance: Option<&crate::instance::InstanceRuntime>,
+    ) -> Self {
+        match instance {
+            Some(rt) => Self {
+                heartbeat: heartbeat.clone(),
+                instance_id: Some(rt.id.clone()),
+                machine_id: Some(rt.identity.machine_id.clone()),
+                hardware_uuid: Some(rt.identity.hardware_uuid.clone()),
+                mac_address: Some(rt.identity.mac_address.clone()),
+                serial_number: Some(rt.identity.serial_number.clone()),
+                telemetry_id: Some(rt.identity.telemetry_id.clone()),
+                bind_ip: rt.network.bind_ip.map(|ip| ip.to_string()),
+            },
+            None => Self {
+                heartbeat: heartbeat.clone(),
+                instance_id: None,
+                machine_id: None,
+                hardware_uuid: None,
+                mac_address: None,
+                serial_number: None,
+                telemetry_id: None,
+                bind_ip: None,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegistrationResponse {
     pub status: String,
     #[serde(default)]
@@ -159,7 +209,7 @@ impl Default for LeaseAction {
     fn default() -> Self {
         Self {
             lease_seconds: 900,
-            external_ip: None,
+            external_ip: crate::instance::effective_external_ip(),
         }
     }
 }

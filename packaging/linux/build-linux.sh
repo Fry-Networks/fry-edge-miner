@@ -66,6 +66,11 @@ for item in "${ROOT_DIR}/dist"/*; do
 done
 
 cp -a "${ROOT_DIR}/packaging/systemd/fry-edge-miner.service" "${STAGE_DIR}/systemd/"
+cp -a "${ROOT_DIR}/packaging/systemd/fem-instance@.service" "${STAGE_DIR}/systemd/"
+mkdir -p "${STAGE_DIR}/libexec"
+cp -a "${ROOT_DIR}/scripts/multi-instance/fem-multi-linux.sh" "${STAGE_DIR}/libexec/"
+cp -a "${ROOT_DIR}/scripts/multi-instance/fem-macvlan-host-shim.sh" "${STAGE_DIR}/libexec/"
+chmod 0755 "${STAGE_DIR}/libexec/fem-multi-linux.sh" "${STAGE_DIR}/libexec/fem-macvlan-host-shim.sh"
 
 TARBALL="${OUT_DIR}/fry-edge-miner-linux-${ARCH_NORM}.tar.gz"
 tar -C "${STAGE_DIR}" -czf "${TARBALL}" .

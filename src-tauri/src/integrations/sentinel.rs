@@ -81,10 +81,18 @@ impl SentinelIntegration {
     /// (127.0.0.1) when lookup fails — the node still boots, it is simply not
     /// reachable from the network until the operator forwards a port.
     async fn public_addr() -> String {
-        let client = match reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-        {
+        if let Some(ext) = crate::instance::effective_external_ip() {
+            return ext;
+        }
+        let (bind_ip, bind_iface) = crate::instance::active_instance()
+            .map(|rt| (rt.network.bind_ip, rt.network.bind_interface.as_deref()))
+            .unwrap_or((None, None));
+        let builder = crate::instance::apply_network_binding(
+            reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)),
+            bind_ip,
+            bind_iface,
+        );
+        let client = match builder.build() {
             Ok(c) => c,
             Err(_) => return "127.0.0.1".to_string(),
         };
@@ -100,6 +108,34 @@ impl SentinelIntegration {
         }
     }
 
+    fn effective_compose_yaml() -> String {
+        let base = include_str!("sentinel_deploy/docker-compose.yml");
+        let Some(inst) = crate::instance::active_instance() else {
+            return base.to_string();
+        };
+        let id = &inst.id;
+        let api_port = inst.ports.sentinel_api_port;
+        let wg_port = inst.ports.sentinel_wg_port;
+        base.replace(
+            "container_name: sentinel_dvpnx_node",
+            &format!("container_name: sentinel_dvpnx_node_{id}"),
+        )
+        .replace("\"37729:37729\"", &format!("\"{api_port}:37729\""))
+        .replace("\"51820:51820/udp\"", &format!("\"{wg_port}:51820/udp\""))
+        .replace("sentinel_config:", &format!("sentinel_config_{id}:"))
+    }
+
+    fn docker_compose_cmd() -> std::process::Command {
+        let mut cmd = crate::integrations::docker_manager::docker_command();
+        if let Some(inst) = crate::instance::active_instance() {
+            cmd.env(
+                "COMPOSE_PROJECT_NAME",
+                crate::instance::compose_project_for("fem-sentinel", Some(&inst.id)),
+            );
+        }
+        cmd
+    }
+
     fn compose_run(
         compose: &std::path::Path,
         extra: &[&str],
@@ -110,7 +146,7 @@ impl SentinelIntegration {
         args.push("sentinel-dvpnx");
         args.extend_from_slice(extra);
 
-        let mut child = crate::integrations::docker_manager::docker_command()
+        let mut child = Self::docker_compose_cmd()
             .args(&args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -291,11 +327,11 @@ impl Integration for SentinelIntegration {
         let compose = compose_file()?;
         tokio::fs::create_dir_all(&deploy_dir).await?;
 
-        // Write Docker Compose file from embedded content
-        tokio::fs::write(&compose, include_str!("sentinel_deploy/docker-compose.yml")).await?;
+        // Write Docker Compose file from embedded content (instance-namespaced in multi-instance mode)
+        tokio::fs::write(&compose, Self::effective_compose_yaml()).await?;
 
         info!("Pulling Sentinel dVPN image");
-        let output = crate::integrations::docker_manager::docker_command()
+        let output = Self::docker_compose_cmd()
             .args(["compose", "-f", &compose.to_string_lossy(), "pull"])
             .output_bounded(crate::supervisor::platform::LONG_TIMEOUT)?;
 
@@ -331,13 +367,13 @@ impl Integration for SentinelIntegration {
         // deploy dir would otherwise pin a stale compose file forever. Refresh
         // it from the shipped content, then make sure the volume really holds a
         // config + `main` key (both are required for `dvpnx start`).
-        tokio::fs::write(&compose, include_str!("sentinel_deploy/docker-compose.yml")).await?;
+        tokio::fs::write(&compose, Self::effective_compose_yaml()).await?;
         if Self::node_address(&compose).is_none() {
             Self::init_node_config(&compose).await?;
         }
 
         info!("Starting Sentinel dVPN containers");
-        let output = crate::integrations::docker_manager::docker_command()
+        let output = Self::docker_compose_cmd()
             .args(["compose", "-f", &compose.to_string_lossy(), "up", "-d"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -359,7 +395,7 @@ impl Integration for SentinelIntegration {
     async fn stop(&self) -> Result<()> {
         let compose = compose_file()?;
         if compose.exists() {
-            crate::integrations::docker_manager::docker_command()
+            Self::docker_compose_cmd()
                 .args(["compose", "-f", &compose.to_string_lossy(), "stop"])
                 .output_bounded(crate::supervisor::platform::PROBE_TIMEOUT)?;
             info!("Stopped Sentinel dVPN containers");
@@ -386,7 +422,7 @@ impl Integration for SentinelIntegration {
         }
 
         // Check container state via docker compose ps
-        match crate::integrations::docker_manager::docker_command()
+        match Self::docker_compose_cmd()
             .args([
                 "compose",
                 "-f",
