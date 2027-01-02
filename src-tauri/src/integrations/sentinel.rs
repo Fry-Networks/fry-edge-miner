@@ -84,6 +84,79 @@ fn tail_lines(s: &str, n: usize) -> String {
     lines[start..].join("\n")
 }
 
+/// Pure helper: render a Sentinel `docker-compose.yml` for the given instance runtime.
+///
+/// Single-instance (`None`) returns `base` unchanged. Multi-instance (`Some(inst)`)
+/// namespaces the container name, volume name, and ports, binds published ports to
+/// `inst.network.bind_ip` when non-unspecified, and attaches `inst.network.docker_network`
+/// as an external network when configured.
+pub fn effective_compose_yaml_from(
+    base: &str,
+    inst: Option<&crate::instance::InstanceRuntime>,
+) -> String {
+    let Some(inst) = inst else {
+        return base.to_string();
+    };
+    let id = &inst.id;
+    let api_port = inst.ports.sentinel_api_port;
+    let wg_port = inst.ports.sentinel_wg_port;
+    let bind_prefix = match inst.network.bind_ip {
+        Some(ip) if !ip.is_unspecified() => {
+            if ip.is_ipv6() {
+                format!("[{ip}]:")
+            } else {
+                format!("{ip}:")
+            }
+        }
+        _ => String::new(),
+    };
+    let container_line = format!("container_name: sentinel_dvpnx_node_{id}");
+    let mut rendered = base
+        .replace("container_name: sentinel_dvpnx_node", &container_line)
+        .replace(
+            "\"37729:37729\"",
+            &format!("\"{bind_prefix}{api_port}:37729\""),
+        )
+        .replace(
+            "\"51820:51820/udp\"",
+            &format!("\"{bind_prefix}{wg_port}:51820/udp\""),
+        )
+        .replace("sentinel_config:", &format!("sentinel_config_{id}:"));
+
+    if let Some(net) = inst
+        .network
+        .docker_network
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let indent = rendered
+            .lines()
+            .find(|line| line.trim_start().starts_with(&container_line))
+            .map(|line| {
+                let prefix_len = line.len() - line.trim_start().len();
+                line[..prefix_len].to_string()
+            })
+            .unwrap_or_else(|| "    ".to_string());
+        let with_service_net = format!("{container_line}\n{indent}networks:\n{indent}  - {net}");
+        rendered = rendered.replacen(&container_line, &with_service_net, 1);
+
+        if !rendered.contains("\nnetworks:") && !rendered.starts_with("networks:") {
+            if !rendered.ends_with('\n') {
+                rendered.push('\n');
+            }
+            rendered.push_str(&format!("\nnetworks:\n  {net}:\n    external: true\n"));
+        }
+    }
+
+    rendered
+}
+
+/// Render the embedded Sentinel `docker-compose.yml` for the given instance runtime.
+pub fn effective_compose_yaml_for(inst: Option<&crate::instance::InstanceRuntime>) -> String {
+    effective_compose_yaml_from(include_str!("sentinel_deploy/docker-compose.yml"), inst)
+}
+
 pub struct SentinelIntegration;
 
 impl SentinelIntegration {
@@ -119,20 +192,7 @@ impl SentinelIntegration {
     }
 
     fn effective_compose_yaml() -> String {
-        let base = include_str!("sentinel_deploy/docker-compose.yml");
-        let Some(inst) = crate::instance::active_instance() else {
-            return base.to_string();
-        };
-        let id = &inst.id;
-        let api_port = inst.ports.sentinel_api_port;
-        let wg_port = inst.ports.sentinel_wg_port;
-        base.replace(
-            "container_name: sentinel_dvpnx_node",
-            &format!("container_name: sentinel_dvpnx_node_{id}"),
-        )
-        .replace("\"37729:37729\"", &format!("\"{api_port}:37729\""))
-        .replace("\"51820:51820/udp\"", &format!("\"{wg_port}:51820/udp\""))
-        .replace("sentinel_config:", &format!("sentinel_config_{id}:"))
+        effective_compose_yaml_for(crate::instance::active_instance())
     }
 
     fn docker_compose_cmd() -> std::process::Command {

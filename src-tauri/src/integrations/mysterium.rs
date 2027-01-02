@@ -38,6 +38,26 @@ const SDK_LOG_LEVEL: &str = "info";
 /// QUIC connection success marker (verbatim from live earner stderr, Go zerolog format).
 const QUIC_CONNECTED_MARKER: &str = "Connected to QUIC server";
 
+/// Pure helper: build CLI arguments for `sdk_client` with optional multi-instance isolation.
+///
+/// Single-instance (`None`) preserves the exact historic `["--user.token=...", "--log.level=..."]`
+/// invocation. Multi-instance (`Some(rt)`) appends an isolated per-instance `--data-dir`
+/// under `<instance_home>/mysterium/data`.
+pub fn sdk_client_args_for(
+    token: &str,
+    inst: Option<&crate::instance::InstanceRuntime>,
+) -> Vec<String> {
+    let mut args = vec![
+        format!("--user.token={token}"),
+        format!("--log.level={SDK_LOG_LEVEL}"),
+    ];
+    if let Some(rt) = inst {
+        let data_dir = rt.paths.home_dir.join("mysterium").join("data");
+        args.push(format!("--data-dir={}", data_dir.display()));
+    }
+    args
+}
+
 pub struct MysteriumIntegration {
     pub api_client: Arc<ApiClient>,
     pub config: Arc<ConfigStore>,
@@ -443,9 +463,12 @@ impl Integration for MysteriumIntegration {
         };
 
         let binary_str = binary.to_string_lossy().to_string();
-        let token_arg = format!("--user.token={}", token);
-        let log_level_arg = format!("--log.level={}", SDK_LOG_LEVEL);
-        let args = [token_arg.as_str(), log_level_arg.as_str()];
+        let active = crate::instance::active_instance();
+        if let Some(rt) = active {
+            let _ = std::fs::create_dir_all(rt.paths.home_dir.join("mysterium").join("data"));
+        }
+        let owned_args = sdk_client_args_for(token, active);
+        let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
 
         // Lock supervisor in explicit scope — guard drops at }
         {
