@@ -742,6 +742,26 @@ impl InstancePorts {
             }
         }
     }
+
+    /// Deterministic Titan Edge RPC listen port (`1234` in single-instance mode,
+    /// `13000 + slot` in multi-instance mode — disjoint from all other port ranges).
+    pub fn titan_port(&self) -> u16 {
+        if self.slot == 0 {
+            1234
+        } else {
+            13000u16.saturating_add(self.slot)
+        }
+    }
+
+    /// Deterministic Mysterium Tequilapi port (`4050` in single-instance mode,
+    /// `4050 + slot` in multi-instance mode — disjoint from all other port ranges).
+    pub fn mysterium_tequilapi_port(&self) -> u16 {
+        if self.slot == 0 {
+            4050
+        } else {
+            4050u16.saturating_add(self.slot)
+        }
+    }
 }
 
 /// Per-instance network binding configuration (IP, interface, MAC, Docker macvlan network).
@@ -833,6 +853,20 @@ impl InstanceRuntime {
         match self.network.bind_ip {
             Some(ip) if !ip.is_unspecified() => ip.to_string(),
             _ => "127.0.0.1".to_string(),
+        }
+    }
+
+    /// Routable `host:port` listen address for `titan-edge` (`[Network] ListenAddress`).
+    ///
+    /// `titan-edge` binds this UDP socket for outbound QUIC traffic to `titannet.io`,
+    /// so when `bind_ip` is unset (or unspecified) this uses wildcard `0.0.0.0:<port>`
+    /// rather than `127.0.0.1:<port>` (which fails with `sendmsg: invalid argument`
+    /// when dialing external hosts).
+    pub fn titan_listen_addr(&self) -> String {
+        let port = self.ports.titan_port();
+        match self.network.bind_ip {
+            Some(ip) if !ip.is_unspecified() => std::net::SocketAddr::new(ip, port).to_string(),
+            _ => format!("0.0.0.0:{port}"),
         }
     }
 }
@@ -1079,6 +1113,7 @@ pub fn sidecar_env_for(instance: &InstanceRuntime, partner_id: &str) -> Vec<(Str
             }
         }
         "titan" => {
+            let titan_path = partner_home.join(".titanedge");
             let storage = instance
                 .paths
                 .data_dir
@@ -1086,10 +1121,39 @@ pub fn sidecar_env_for(instance: &InstanceRuntime, partner_id: &str) -> Vec<(Str
                 .join("partners")
                 .join("titan")
                 .join("storage");
-            let _ = std::fs::create_dir_all(&storage);
+            for d in [&titan_path, &storage] {
+                let _ = std::fs::create_dir_all(d);
+            }
+            env.push((
+                "TITAN_EDGE_PATH".to_string(),
+                titan_path.to_string_lossy().into_owned(),
+            ));
             env.push((
                 "TITAN_EDGE_STORAGE_PATH".to_string(),
                 storage.to_string_lossy().into_owned(),
+            ));
+            env.push((
+                "TITAN_EDGE_LISTEN_ADDR".to_string(),
+                instance.titan_listen_addr(),
+            ));
+        }
+        "mysterium" => {
+            let myst_data = partner_home.join("data");
+            let myst_config = partner_home.join("config");
+            for d in [&myst_data, &myst_config] {
+                let _ = std::fs::create_dir_all(d);
+            }
+            env.push((
+                "MYST_DATA_DIR".to_string(),
+                myst_data.to_string_lossy().into_owned(),
+            ));
+            env.push((
+                "MYST_CONFIG_DIR".to_string(),
+                myst_config.to_string_lossy().into_owned(),
+            ));
+            env.push((
+                "MYST_TEQUILAPI_PORT".to_string(),
+                instance.ports.mysterium_tequilapi_port().to_string(),
             ));
         }
         "storj" => {

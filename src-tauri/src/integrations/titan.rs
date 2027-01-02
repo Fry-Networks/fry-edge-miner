@@ -349,6 +349,56 @@ const EXPECTED_SHA256: &str = "6f37eea5cfcd6f799cd629d6e02a5636fb5c92995f73f0791
 const USER_AGENT: &str = concat!("FryEdgeMiner/", env!("CARGO_PKG_VERSION"));
 const DAEMON_URL: &str = "https://cassini-locator.titannet.io:5000/rpc/v0";
 
+/// Pure helper: build `titan-edge` daemon start arguments.
+///
+/// `titan-edge daemon start` accepts `--init` and `--url=...`; per-instance
+/// isolation is driven through `TITAN_EDGE_PATH`, `TITAN_EDGE_STORAGE_PATH`,
+/// `TITAN_EDGE_LISTEN_ADDR`, and per-instance `config.toml` (`ListenAddress`).
+pub fn daemon_start_args_for(_inst: Option<&crate::instance::InstanceRuntime>) -> Vec<String> {
+    vec![
+        "daemon".to_string(),
+        "start".to_string(),
+        "--init".to_string(),
+        format!("--url={DAEMON_URL}"),
+    ]
+}
+
+/// Pure helper: build Titan-specific isolated environment variables for the
+/// given instance runtime (`Vec::new()` in single-instance mode).
+pub fn effective_titan_env_for(
+    inst: Option<&crate::instance::InstanceRuntime>,
+) -> Vec<(String, String)> {
+    let Some(rt) = inst else {
+        return Vec::new();
+    };
+    let titan_path = rt.paths.home_dir.join("titan").join(".titanedge");
+    let storage = rt
+        .paths
+        .data_dir
+        .join("FryEdgeMiner")
+        .join("partners")
+        .join("titan")
+        .join("storage");
+    vec![
+        (
+            "TITAN_EDGE_PATH".to_string(),
+            titan_path.to_string_lossy().into_owned(),
+        ),
+        (
+            "TITAN_EDGE_STORAGE_PATH".to_string(),
+            storage.to_string_lossy().into_owned(),
+        ),
+        ("TITAN_EDGE_LISTEN_ADDR".to_string(), rt.titan_listen_addr()),
+    ]
+}
+
+/// Pure helper: render the `[Network]` `ListenAddress` TOML snippet for a
+/// multi-instance `titan-edge` `config.toml`.
+pub fn render_instance_config_listen(inst: &crate::instance::InstanceRuntime) -> String {
+    let addr = inst.titan_listen_addr();
+    format!("[Network]\nListenAddress = \"{addr}\"\n")
+}
+
 pub struct TitanIntegration {
     pub supervisor: Arc<Mutex<Supervisor>>,
     pub log_dir: PathBuf,
@@ -874,16 +924,26 @@ impl Integration for TitanIntegration {
         }
 
         let binary_str = binary.to_string_lossy().to_string();
-        let args = [
-            "daemon",
-            "start",
-            "--init",
-            &format!("--url={}", DAEMON_URL),
-        ];
+        let active = crate::instance::active_instance();
+        if let Some(rt) = active {
+            let titan_path = rt.paths.home_dir.join("titan").join(".titanedge");
+            let _ = std::fs::create_dir_all(&titan_path);
+            let config_path = titan_path.join("config.toml");
+            if !config_path.exists() {
+                let _ = std::fs::write(&config_path, render_instance_config_listen(rt));
+            }
+        }
+        let owned_args = daemon_start_args_for(active);
+        let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        let owned_env = effective_titan_env_for(active);
+        let env_refs: Vec<(&str, &str)> = owned_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
 
         {
             let mut sup = self.supervisor.lock().unwrap();
-            sup.start_integration("titan", &binary_str, &args)
+            sup.start_integration_with_env("titan", &binary_str, &args, &env_refs)
                 .map_err(|e| anyhow::anyhow!("Failed to spawn titan-edge daemon: {}", e))?;
         }
 

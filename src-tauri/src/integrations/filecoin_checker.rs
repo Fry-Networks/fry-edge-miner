@@ -1,3 +1,6 @@
+// Retired-partner compatibility module exercised via --lib/integration tests; not instantiated in desktop bin.
+#![allow(dead_code)]
+
 use super::{HealthStatus, Integration, PocGateData};
 use anyhow::Result;
 use async_trait::async_trait;
