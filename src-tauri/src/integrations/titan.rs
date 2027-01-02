@@ -349,16 +349,6 @@ const EXPECTED_SHA256: &str = "6f37eea5cfcd6f799cd629d6e02a5636fb5c92995f73f0791
 const USER_AGENT: &str = concat!("FryEdgeMiner/", env!("CARGO_PKG_VERSION"));
 const DAEMON_URL: &str = "https://cassini-locator.titannet.io:5000/rpc/v0";
 
-/// Compute the per-instance `host:port` listen address for `titan-edge`.
-fn titan_listen_addr_for(inst: &crate::instance::InstanceRuntime) -> String {
-    match inst.network.bind_ip {
-        Some(ip) if !ip.is_unspecified() => {
-            std::net::SocketAddr::new(ip, inst.ports.titan_port()).to_string()
-        }
-        _ => format!("127.0.0.1:{}", inst.ports.titan_port()),
-    }
-}
-
 /// Pure helper: build `titan-edge` daemon start arguments.
 ///
 /// `titan-edge daemon start` accepts `--init` and `--url=...`; per-instance
@@ -398,17 +388,14 @@ pub fn effective_titan_env_for(
             "TITAN_EDGE_STORAGE_PATH".to_string(),
             storage.to_string_lossy().into_owned(),
         ),
-        (
-            "TITAN_EDGE_LISTEN_ADDR".to_string(),
-            titan_listen_addr_for(rt),
-        ),
+        ("TITAN_EDGE_LISTEN_ADDR".to_string(), rt.titan_listen_addr()),
     ]
 }
 
 /// Pure helper: render the `[Network]` `ListenAddress` TOML snippet for a
 /// multi-instance `titan-edge` `config.toml`.
 pub fn render_instance_config_listen(inst: &crate::instance::InstanceRuntime) -> String {
-    let addr = titan_listen_addr_for(inst);
+    let addr = inst.titan_listen_addr();
     format!("[Network]\nListenAddress = \"{addr}\"\n")
 }
 

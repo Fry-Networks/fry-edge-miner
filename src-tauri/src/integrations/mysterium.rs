@@ -38,24 +38,21 @@ const SDK_LOG_LEVEL: &str = "info";
 /// QUIC connection success marker (verbatim from live earner stderr, Go zerolog format).
 const QUIC_CONNECTED_MARKER: &str = "Connected to QUIC server";
 
-/// Pure helper: build CLI arguments for `sdk_client` with optional multi-instance isolation.
+/// Pure helper: build CLI arguments for `sdk_client`.
 ///
-/// Single-instance (`None`) preserves the exact historic `["--user.token=...", "--log.level=..."]`
-/// invocation. Multi-instance (`Some(rt)`) appends an isolated per-instance `--data-dir`
-/// under `<instance_home>/mysterium/data`.
+/// The pinned `sdk_client` binary only defines `--user.token` and `--log.level`
+/// (unknown flags cause a fatal startup error in Go's flag parser). Multi-instance
+/// isolation is enforced via `instance::sidecar_env_for` (`HOME`, `USERPROFILE`,
+/// `APPDATA`, `LOCALAPPDATA`, `XDG_*`, `MYST_DATA_DIR`, `MYST_CONFIG_DIR`,
+/// `MYST_TEQUILAPI_PORT`) and the per-instance working/data directories.
 pub fn sdk_client_args_for(
     token: &str,
-    inst: Option<&crate::instance::InstanceRuntime>,
+    _inst: Option<&crate::instance::InstanceRuntime>,
 ) -> Vec<String> {
-    let mut args = vec![
+    vec![
         format!("--user.token={token}"),
         format!("--log.level={SDK_LOG_LEVEL}"),
-    ];
-    if let Some(rt) = inst {
-        let data_dir = rt.paths.home_dir.join("mysterium").join("data");
-        args.push(format!("--data-dir={}", data_dir.display()));
-    }
-    args
+    ]
 }
 
 pub struct MysteriumIntegration {

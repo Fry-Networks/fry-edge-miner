@@ -84,6 +84,17 @@ fn tail_lines(s: &str, n: usize) -> String {
     lines[start..].join("\n")
 }
 
+/// Strict Docker network name validation (`^[A-Za-z0-9][A-Za-z0-9_.-]*$`).
+/// Rejects newlines, whitespace, colons, and YAML metacharacters before compose interpolation.
+fn is_valid_docker_network_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
 /// Pure helper: render a Sentinel `docker-compose.yml` for the given instance runtime.
 ///
 /// Single-instance (`None`) returns `base` unchanged. Multi-instance (`Some(inst)`)
@@ -127,8 +138,7 @@ pub fn effective_compose_yaml_from(
         .network
         .docker_network
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_valid_docker_network_name(s))
     {
         let indent = rendered
             .lines()

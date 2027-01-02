@@ -137,6 +137,48 @@ volumes:
 }
 
 #[test]
+fn sentinel_compose_rejects_invalid_docker_network_names() {
+    let base_yaml = "\
+services:
+  sentinel-dvpnx:
+    container_name: sentinel_dvpnx_node
+    ports:
+      - \"37729:37729\"
+      - \"51820:51820/udp\"
+    volumes:
+      - sentinel_config:/root/.sentinel-dvpnx
+
+volumes:
+  sentinel_config:
+";
+
+    let tmp = make_temp_base("sentinel-net-validation");
+    for bad in [
+        "fem_net\n    privileged: true",
+        "bad net",
+        "-leading-dash",
+        "net:colon",
+        "net;inject",
+        " fem_net ",
+        "",
+    ] {
+        let inst = make_instance(&tmp, "inst-1", None, Some(bad));
+        let rendered = sentinel::effective_compose_yaml_from(base_yaml, Some(&inst));
+        assert!(
+            !rendered.contains("external: true") && !rendered.contains("privileged"),
+            "invalid docker_network {bad:?} must be ignored, got:\n{rendered}"
+        );
+    }
+
+    let valid_inst = make_instance(&tmp, "inst-1", None, Some("fem-net_01.prod"));
+    let rendered = sentinel::effective_compose_yaml_from(base_yaml, Some(&valid_inst));
+    assert!(rendered.contains("networks:\n      - fem-net_01.prod"));
+    assert!(rendered.contains("\nnetworks:\n  fem-net_01.prod:\n    external: true\n"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn instance_ports_titan_and_mysterium_are_deterministic_and_non_colliding() {
     let default_ports = InstancePorts::for_instance(None);
     assert_eq!(default_ports.titan_port(), 1234);
@@ -193,7 +235,7 @@ fn sidecar_env_isolates_titan_and_mysterium_across_instances() {
     let inst1 = make_instance(
         &tmp,
         "inst-1",
-        Some(IpAddr::V4(Ipv4Addr::new(10, 20, 0, 11))),
+        Some(IpAddr::V4(Ipv4Addr::new(192, 168, 15, 241))),
         None,
     );
     let inst2 = make_instance(
@@ -202,11 +244,11 @@ fn sidecar_env_isolates_titan_and_mysterium_across_instances() {
         Some(IpAddr::V4(Ipv4Addr::new(10, 20, 0, 12))),
         None,
     );
-    let inst_loopback = make_instance(&tmp, "inst-3", None, None);
+    let inst_wildcard = make_instance(&tmp, "inst-3", None, None);
 
     let t1 = sidecar_env_for(&inst1, "titan");
     let t2 = sidecar_env_for(&inst2, "titan");
-    let t3 = sidecar_env_for(&inst_loopback, "titan");
+    let t3 = sidecar_env_for(&inst_wildcard, "titan");
 
     let t1_path = env_val(&t1, "TITAN_EDGE_PATH").expect("inst-1 TITAN_EDGE_PATH");
     let t2_path = env_val(&t2, "TITAN_EDGE_PATH").expect("inst-2 TITAN_EDGE_PATH");
@@ -219,7 +261,7 @@ fn sidecar_env_isolates_titan_and_mysterium_across_instances() {
     let t3_listen = env_val(&t3, "TITAN_EDGE_LISTEN_ADDR").expect("inst-3 TITAN_EDGE_LISTEN_ADDR");
     assert_eq!(
         t1_listen,
-        format!("10.20.0.11:{}", inst1.ports.titan_port())
+        format!("192.168.15.241:{}", inst1.ports.titan_port())
     );
     assert_eq!(
         t2_listen,
@@ -227,7 +269,7 @@ fn sidecar_env_isolates_titan_and_mysterium_across_instances() {
     );
     assert_eq!(
         t3_listen,
-        format!("127.0.0.1:{}", inst_loopback.ports.titan_port())
+        format!("0.0.0.0:{}", inst_wildcard.ports.titan_port())
     );
     assert_ne!(t1_listen, t2_listen);
 
@@ -240,10 +282,16 @@ fn sidecar_env_isolates_titan_and_mysterium_across_instances() {
     let m2_cfg = env_val(&m2, "MYST_CONFIG_DIR").expect("inst-2 MYST_CONFIG_DIR");
     let m1_port = env_val(&m1, "MYST_TEQUILAPI_PORT").expect("inst-1 MYST_TEQUILAPI_PORT");
     let m2_port = env_val(&m2, "MYST_TEQUILAPI_PORT").expect("inst-2 MYST_TEQUILAPI_PORT");
+    let m1_home = env_val(&m1, "HOME").expect("inst-1 HOME");
+    let m2_home = env_val(&m2, "HOME").expect("inst-2 HOME");
+    let m1_appdata = env_val(&m1, "APPDATA").expect("inst-1 APPDATA");
+    let m2_appdata = env_val(&m2, "APPDATA").expect("inst-2 APPDATA");
 
     assert_ne!(m1_data, m2_data);
     assert_ne!(m1_cfg, m2_cfg);
     assert_ne!(m1_port, m2_port);
+    assert_ne!(m1_home, m2_home);
+    assert_ne!(m1_appdata, m2_appdata);
     assert!(m1_data.contains("inst-1") && m1_data.contains("mysterium"));
     assert!(m2_data.contains("inst-2") && m2_data.contains("mysterium"));
     assert!(m1_cfg.contains("inst-1") && m1_cfg.contains("mysterium"));
@@ -269,10 +317,11 @@ fn titan_helpers_preserve_single_instance_and_isolate_multi_instance() {
     assert!(titan::effective_titan_env_for(None).is_empty());
 
     let tmp = make_temp_base("titan-helpers");
-    let inst1 = make_instance(
+    let inst1_wildcard = make_instance(&tmp, "inst-1", None, None);
+    let inst1_bound = make_instance(
         &tmp,
         "inst-1",
-        Some(IpAddr::V4(Ipv4Addr::new(10, 20, 0, 11))),
+        Some(IpAddr::V4(Ipv4Addr::new(192, 168, 15, 241))),
         None,
     );
     let inst2 = make_instance(
@@ -282,36 +331,41 @@ fn titan_helpers_preserve_single_instance_and_isolate_multi_instance() {
         None,
     );
 
-    assert_eq!(titan::daemon_start_args_for(Some(&inst1)), default_args);
+    assert_eq!(
+        titan::daemon_start_args_for(Some(&inst1_wildcard)),
+        default_args
+    );
+    assert_eq!(inst1_wildcard.titan_listen_addr(), "0.0.0.0:13001");
+    assert_eq!(inst1_bound.titan_listen_addr(), "192.168.15.241:13001");
 
-    let env1 = titan::effective_titan_env_for(Some(&inst1));
+    let env1 = titan::effective_titan_env_for(Some(&inst1_bound));
     let env2 = titan::effective_titan_env_for(Some(&inst2));
     assert_ne!(
         env_val(&env1, "TITAN_EDGE_PATH"),
         env_val(&env2, "TITAN_EDGE_PATH")
+    );
+    assert_eq!(
+        env_val(&env1, "TITAN_EDGE_LISTEN_ADDR"),
+        Some("192.168.15.241:13001")
     );
     assert_ne!(
         env_val(&env1, "TITAN_EDGE_LISTEN_ADDR"),
         env_val(&env2, "TITAN_EDGE_LISTEN_ADDR")
     );
 
-    let cfg1 = titan::render_instance_config_listen(&inst1);
+    let cfg_wild = titan::render_instance_config_listen(&inst1_wildcard);
+    let cfg_bound = titan::render_instance_config_listen(&inst1_bound);
     let cfg2 = titan::render_instance_config_listen(&inst2);
-    assert!(cfg1.contains(&format!(
-        "ListenAddress = \"10.20.0.11:{}\"",
-        inst1.ports.titan_port()
-    )));
-    assert!(cfg2.contains(&format!(
-        "ListenAddress = \"10.20.0.12:{}\"",
-        inst2.ports.titan_port()
-    )));
-    assert_ne!(cfg1, cfg2);
+    assert!(cfg_wild.contains("ListenAddress = \"0.0.0.0:13001\""));
+    assert!(cfg_bound.contains("ListenAddress = \"192.168.15.241:13001\""));
+    assert!(cfg2.contains("ListenAddress = \"10.20.0.12:13002\""));
+    assert_ne!(cfg_bound, cfg2);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
-fn mysterium_sdk_client_args_isolate_data_dir_and_preserve_single_instance() {
+fn mysterium_sdk_client_args_emit_only_verified_flags_and_env_isolates_state() {
     let single = mysterium::sdk_client_args_for("tok-test-123", None);
     assert_eq!(
         single,
@@ -325,13 +379,19 @@ fn mysterium_sdk_client_args_isolate_data_dir_and_preserve_single_instance() {
     let a1 = mysterium::sdk_client_args_for("tok-test-123", Some(&inst1));
     let a2 = mysterium::sdk_client_args_for("tok-test-123", Some(&inst2));
 
-    assert_eq!(&a1[..2], &["--user.token=tok-test-123", "--log.level=info"]);
-    assert_eq!(&a2[..2], &["--user.token=tok-test-123", "--log.level=info"]);
-    assert_eq!(a1.len(), 3);
-    assert_eq!(a2.len(), 3);
-    assert!(a1[2].starts_with("--data-dir=") && a1[2].contains("inst-1"));
-    assert!(a2[2].starts_with("--data-dir=") && a2[2].contains("inst-2"));
-    assert_ne!(a1[2], a2[2]);
+    // Pinned sdk_client only defines --user.token and --log.level (rejects --data-dir).
+    assert_eq!(a1, vec!["--user.token=tok-test-123", "--log.level=info"]);
+    assert_eq!(a2, vec!["--user.token=tok-test-123", "--log.level=info"]);
+    assert!(!a1.iter().any(|arg| arg.starts_with("--data-dir")));
+
+    // Multi-instance isolation is enforced via sidecar_env_for.
+    let e1 = sidecar_env_for(&inst1, "mysterium");
+    let e2 = sidecar_env_for(&inst2, "mysterium");
+    for key in ["MYST_DATA_DIR", "MYST_TEQUILAPI_PORT", "HOME", "APPDATA"] {
+        let v1 = env_val(&e1, key).unwrap_or_else(|| panic!("inst-1 missing {key}"));
+        let v2 = env_val(&e2, key).unwrap_or_else(|| panic!("inst-2 missing {key}"));
+        assert_ne!(v1, v2, "mysterium sidecar env {key} must not collide");
+    }
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

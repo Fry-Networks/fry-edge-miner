@@ -855,6 +855,20 @@ impl InstanceRuntime {
             _ => "127.0.0.1".to_string(),
         }
     }
+
+    /// Routable `host:port` listen address for `titan-edge` (`[Network] ListenAddress`).
+    ///
+    /// `titan-edge` binds this UDP socket for outbound QUIC traffic to `titannet.io`,
+    /// so when `bind_ip` is unset (or unspecified) this uses wildcard `0.0.0.0:<port>`
+    /// rather than `127.0.0.1:<port>` (which fails with `sendmsg: invalid argument`
+    /// when dialing external hosts).
+    pub fn titan_listen_addr(&self) -> String {
+        let port = self.ports.titan_port();
+        match self.network.bind_ip {
+            Some(ip) if !ip.is_unspecified() => std::net::SocketAddr::new(ip, port).to_string(),
+            _ => format!("0.0.0.0:{port}"),
+        }
+    }
 }
 
 /// Exclusive per-instance advisory lock preventing duplicate launches of the SAME
@@ -1110,12 +1124,6 @@ pub fn sidecar_env_for(instance: &InstanceRuntime, partner_id: &str) -> Vec<(Str
             for d in [&titan_path, &storage] {
                 let _ = std::fs::create_dir_all(d);
             }
-            let listen_addr = match instance.network.bind_ip {
-                Some(ip) if !ip.is_unspecified() => {
-                    std::net::SocketAddr::new(ip, instance.ports.titan_port()).to_string()
-                }
-                _ => format!("127.0.0.1:{}", instance.ports.titan_port()),
-            };
             env.push((
                 "TITAN_EDGE_PATH".to_string(),
                 titan_path.to_string_lossy().into_owned(),
@@ -1124,7 +1132,10 @@ pub fn sidecar_env_for(instance: &InstanceRuntime, partner_id: &str) -> Vec<(Str
                 "TITAN_EDGE_STORAGE_PATH".to_string(),
                 storage.to_string_lossy().into_owned(),
             ));
-            env.push(("TITAN_EDGE_LISTEN_ADDR".to_string(), listen_addr));
+            env.push((
+                "TITAN_EDGE_LISTEN_ADDR".to_string(),
+                instance.titan_listen_addr(),
+            ));
         }
         "mysterium" => {
             let myst_data = partner_home.join("data");
