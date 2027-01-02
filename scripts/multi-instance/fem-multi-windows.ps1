@@ -263,8 +263,85 @@ function New-FemWindowsVnic {
             }
             New-NetIPAddress @params | Out-Null
         }
+        $vnicAdapter = Get-NetAdapter -Name $netAdapterAlias -ErrorAction SilentlyContinue
+        if ($vnicAdapter) {
+            $vnicGuid = if ($vnicAdapter.PSObject.Properties['InterfaceGuid'] -and $vnicAdapter.InterfaceGuid) { [string]$vnicAdapter.InterfaceGuid } else { '' }
+            Clear-FemDedicatedNicApipa -InterfaceIndex $vnicAdapter.ifIndex -InterfaceGuid $vnicGuid | Out-Null
+        }
     }
     return $netAdapterAlias
+}
+
+function Test-FemApipaIp {
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Ip)
+    if ([string]::IsNullOrWhiteSpace($Ip)) { return $false }
+    $parsed = $null
+    if (-not [System.Net.IPAddress]::TryParse($Ip.Trim(), [ref]$parsed)) { return $false }
+    if ($parsed.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { return $false }
+    $b = $parsed.GetAddressBytes()
+    return ($b[0] -eq 169 -and $b[1] -eq 254)
+}
+
+function Get-FemApipaCleanupCandidates {
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$IpEntries,
+        [Parameter(Mandatory)][bool]$DhcpEnabled,
+        [Parameter(Mandatory)][bool]$HasDefaultRoute
+    )
+    # Primary management NIC protection: NEVER strip addresses on a DHCP-enabled default-route NIC.
+    if ($DhcpEnabled -and $HasDefaultRoute) {
+        return @()
+    }
+    $out = [System.Collections.Generic.List[object]]::new()
+    foreach ($entry in $IpEntries) {
+        $addr = if ($entry -is [string]) {
+            $entry
+        } elseif ($null -ne $entry -and $entry.PSObject.Properties['IPAddress']) {
+            [string]$entry.IPAddress
+        } else {
+            ''
+        }
+        if (Test-FemApipaIp -Ip $addr) {
+            $out.Add($entry)
+        }
+    }
+    return @($out.ToArray())
+}
+
+function Clear-FemDedicatedNicApipa {
+    param(
+        [Parameter(Mandatory)][int]$InterfaceIndex,
+        [string]$InterfaceGuid = ''
+    )
+    $iface = Get-NetIPInterface -InterfaceIndex $InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+    $dhcpOn = ($null -ne $iface -and $iface.Dhcp -eq 'Enabled')
+    $hasDefault = [bool](Get-NetRoute -InterfaceIndex $InterfaceIndex -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)
+    if ($dhcpOn -and $hasDefault) {
+        return @()
+    }
+    if (-not [string]::IsNullOrWhiteSpace($InterfaceGuid)) {
+        $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$InterfaceGuid"
+        if (Test-Path $regPath) {
+            try {
+                New-ItemProperty -Path $regPath -Name 'IPAutoconfigurationEnabled' -PropertyType DWord -Value 0 -Force -ErrorAction SilentlyContinue | Out-Null
+            } catch {
+                # Non-fatal if registry path is not writable; Remove-NetIPAddress still runs below.
+            }
+        }
+    }
+    $entries = @(Get-NetIPAddress -InterfaceIndex $InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+    $candidates = @(Get-FemApipaCleanupCandidates -IpEntries $entries -DhcpEnabled $dhcpOn -HasDefaultRoute $hasDefault)
+    $removed = [System.Collections.Generic.List[string]]::new()
+    foreach ($c in $candidates) {
+        $addr = [string]$c.IPAddress
+        Remove-NetIPAddress -InterfaceIndex $InterfaceIndex -IPAddress $addr -Confirm:$false -ErrorAction SilentlyContinue
+        $stillPresent = Get-NetIPAddress -InterfaceIndex $InterfaceIndex -IPAddress $addr -ErrorAction SilentlyContinue
+        if ($stillPresent -and (Get-Command netsh -ErrorAction SilentlyContinue)) {
+            & netsh interface ipv4 delete address name=$InterfaceIndex addr=$addr 2>$null | Out-Null
+        }
+        $removed.Add($addr)
+    }
+    return @($removed.ToArray())
 }
 
 function Test-FemWireRoutableIp {
@@ -337,10 +414,12 @@ function Set-FemDedicatedNic {
     if ($dhcpOn) {
         Set-NetIPInterface -InterfaceIndex $nic.ifIndex -AddressFamily IPv4 -Dhcp Disabled -ErrorAction SilentlyContinue
     }
+    $nicGuid = if ($nic.PSObject.Properties['InterfaceGuid'] -and $nic.InterfaceGuid) { [string]$nic.InterfaceGuid } else { '' }
     $existing = Get-NetIPAddress -InterfaceIndex $nic.ifIndex -IPAddress $Ip -ErrorAction SilentlyContinue
     if (-not $existing) {
         New-NetIPAddress -InterfaceIndex $nic.ifIndex -IPAddress $Ip -PrefixLength $Prefix -SkipAsSource $true | Out-Null
     }
+    Clear-FemDedicatedNicApipa -InterfaceIndex $nic.ifIndex -InterfaceGuid $nicGuid | Out-Null
     return [pscustomobject]@{
         InterfaceAlias = $nic.Name
         MacAddress     = (ConvertTo-CanonicalMac -Mac $nic.MacAddress)
